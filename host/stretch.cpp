@@ -258,20 +258,22 @@ void SoundPipe::push(const std::int16_t *lr, std::size_t frames, double now) {
     dropped_ += frames - took;
 }
 
+double SoundPipe::steer_ms() const {
+    const double gap = frame_gap_.load(std::memory_order_relaxed) * 1000.0;
+    const double block = device_block_ms_.load(std::memory_order_relaxed);
+    if (gap <= 40.0) return 90.0;  // a game that keeps up: low latency
+    return std::clamp(gap * 1.5 + block, config_.target_ms, 250.0);
+}
+
 void SoundPipe::frame(double now) {
     const double dt = pace_frame_time_ < 0.0 ? 0.0 : std::max(0.0, now - pace_frame_time_);
     pace_frame_time_ = now;
     // Keep room to replenish audio while playback is stretched. Once tempo
     // recovers, lower the allowance gradually in wall time: dropping it by
     // 40 ms at once makes the producer wait and introduces another hitch.
-    double target = config_.pace_ms;
-    if (tempo() < kEnter) {
-        // A recent gap must fit together with WSOLA lookahead and one device
-        // block. Otherwise pacing can pin the queue below the gap guard's
-        // unity-tempo threshold even after the producer has recovered.
-        const double reserve = frame_gap_.load(std::memory_order_relaxed) * 1000.0 + kFloorMs + device_block_ms_.load(std::memory_order_relaxed);
-        target = std::max(config_.pace_stretch_ms, reserve);
-    }
+    // While the game keeps up, keep 90 ms; while it is stretched, keep room for
+    // the longest recent frame plus one device block.
+    const double target = std::max({config_.pace_ms, steer_ms(), tempo() < kEnter ? config_.pace_stretch_ms : 0.0});
     // Ageing out a long gap must not abruptly drain its extra headroom either.
     pace_limit_ms_ = std::max(target, pace_limit_ms_ - 100.0 * dt);
     double alive = alive_;
@@ -301,7 +303,7 @@ double SoundPipe::choose_tempo(double now, double waiting_ms) {
     const double last = last_push_.load(std::memory_order_relaxed), s_min = 1.0 / config_.max_ratio;
     if (last >= 0.0 && now - last > kHeld) return 1.0;  // the game is held (a window dragged, a message box): what is left plays out at the plain speed
     double s = 1.0;
-    if (rate < kHealthy) s = rate + (level_ms_ - config_.target_ms) / 1000.0 / kTrimSeconds;
+    if (rate < kHealthy) s = rate + (level_ms_ - steer_ms()) / 1000.0 / kTrimSeconds;
     // do not plan to use more than what is waiting lasts for until the longest recent frame is done
     if (gap > 0.0) s = std::min(s, std::max(0.0, waiting_ms - kFloorMs) / 1000.0 / gap);
     s = std::max(s_min, std::min(1.0, s));

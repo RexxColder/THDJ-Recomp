@@ -2,6 +2,7 @@
 
 #include "hw.hpp"
 #include "io.hpp"
+#include "iop_native.hpp"
 #include "sio2.hpp"
 #include "spu2.hpp"
 #include "../load_stats.hpp"
@@ -480,7 +481,10 @@ std::uint32_t alloc(std::uint32_t size, int mode, std::uint32_t at) {
     return chosen;
 }
 
-void free(std::uint32_t address) { g_used.erase(phys(address)); }
+void free(std::uint32_t address) {
+    native::module_unloaded(phys(address));
+    g_used.erase(phys(address));
+}
 
 std::uint32_t free_total() {
     std::uint32_t used = 0;
@@ -594,6 +598,7 @@ void trace_hle(const char *library, const char *function, const Cpu &c) {
 }
 
 void boot() {
+    native::reset();
     g_hle.clear();
     g_hle_ids.clear();
     g_hle_stubs.clear();
@@ -779,6 +784,30 @@ std::string thread_report() {
     return out;
 }
 
+// The F9 snapshot's cpu.txt: every started IOP thread and its registers, all in hex. Emulation thread only.
+std::string thread_hex_report() {
+    using namespace kernel;
+    std::string out;
+    char b[512];
+    for (const auto &[id, t] : g_threads) {
+        if (t.status == kDormant) continue;
+        const bool live = id == g_current;
+        const Cpu &c = live ? g_cpu : t.context;
+        std::snprintf(b, sizeof b, "IOP_THREAD id %d status %d priority %d wait %d wait_id %d entry %08X\n", id, t.status, t.priority,
+                      static_cast<int>(t.wait), t.wait_id, t.entry);
+        out += b;
+        std::snprintf(b, sizeof b, "  pc %08X npc %08X status %08X cause %08X epc %08X hi %08X lo %08X\n", c.pc, c.npc, c.status, c.cause, c.epc, c.hi, c.lo);
+        out += b;
+        out += "  r:";
+        for (int i = 0; i < 32; ++i) {
+            std::snprintf(b, sizeof b, " %08X", c.r[i]);
+            out += b;
+        }
+        out += "\n";
+    }
+    return out;
+}
+
 void raise_interrupt(unsigned line) { hw::raise_interrupt(line); }
 
 std::int32_t load_module_buffer(const std::vector<std::uint8_t> &data, const std::string &path, const std::string &args,
@@ -863,6 +892,9 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
     const int id = g_next_module++;
     g_modules[id] = Module{id, module_name, base, total, base + entry, base + gp};
     g_module_paths[id] = path;
+    // The generated table is matched by a hash of the original IRX bytes and of the code words
+    // in RAM, so a patched or different module always falls back to the interpreter.
+    native::module_loaded(data.data(), data.size(), module_name.c_str(), base);
     if (g_trace_modules) std::fprintf(stderr, "[iop] module %d %s at 0x%08X size 0x%X entry 0x%08X\n", id, module_name.c_str(), base, total, base + entry);
     return id;
 }
@@ -1022,6 +1054,9 @@ namespace ps2::iop {
 
 void state(ps2::state::Stream &s) {
     s.tag("iop");
+    // Native instances are not part of the state: its RAM and module list decide which translations
+    // are in place, and a state saved by another build can hold another module at that base.
+    if (s.loading()) native::reset();
     s.pod(g_cpu);
     s.bytes(g_ram, kRamSize);
     kernel::state(s);
@@ -1032,6 +1067,7 @@ void state(ps2::state::Stream &s) {
     sio2::state(s);
     spu2::state(s);
     io::state(s);
+    if (s.loading()) native::rescan();
 }
 
 }

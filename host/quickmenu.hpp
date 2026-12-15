@@ -43,6 +43,11 @@ struct Picture {
     int width = 0, height = 0, x = 0, y = 0;
 };
 
+// The same built-in font and fill the panel uses, for the runner's own front-end (host/frontend.cpp): its first screen is drawn
+// with this and needs no other toolkit. Colors are the packed RGBA above; a letter is 5 x 8 pixels scaled by `scale`.
+void fill_rect(Picture &picture, int x, int y, int width, int height, std::uint32_t color);
+void draw_text(Picture &picture, int x, int y, int scale, const std::string &line, std::uint32_t color);
+
 class Menu {
 public:
     bool is_open() const { return open_; }

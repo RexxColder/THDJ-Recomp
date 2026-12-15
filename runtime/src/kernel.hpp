@@ -39,6 +39,8 @@ void dump();
 // The F9 report's thread list, the same words the end-of-run list uses. Call them only on the emulation thread.
 std::string thread_summary();  // one plain line, e.g. "every EE thread waits: main thread on semaphore 49 (count 0, 1 waiting), ..."
 std::string thread_report();   // one line per started thread
+// PS2_SNAPSHOT=1 (F9): every started EE thread with its registers in hex. Emulation thread only, like the two above.
+std::string thread_hex_report();
 
 // The interrupt trace (PS2_TRACE_INTC=1), off by default: g_trace_irq is the one flag the hot paths test.
 extern bool g_trace_irq;

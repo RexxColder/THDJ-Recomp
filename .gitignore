@@ -75,3 +75,7 @@ __pycache__/
 
 # Games packed into one file (scripts/extract_disc.py bundle).
 /dist/
+
+# Development staging (subagent work copies, test states/cards, logs): never committed.
+/staging/
+/kernel_sys_test.log

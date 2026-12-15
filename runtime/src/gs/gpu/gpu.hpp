@@ -35,6 +35,15 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut);
 void flush();
 void texflush();
 void wait_idle();
+// Seam WebGPU (PS2_SEAMGPU): the GS thread hands a validated native batch here. seam_wait drains the commands queued before it so
+// the native draw lands in stream order; seam_vram/seam_device/seam_queue expose the buffers the new pipeline shares. Off unless the
+// switch is set; nothing else calls them.
+void seam_wait();
+void *seam_vram();
+void *seam_device();
+void *seam_queue();
+// 1: the packet was a seam native batch and was handled (drawn or handed to the embedded fallback); 0: not a seam packet.
+int seam_packet(const std::uint8_t *data, std::uint32_t qwc);
 void download(std::uint8_t *memory, std::uint32_t offset = 0, std::uint32_t bytes = kMemorySize);
 bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes, std::uint32_t serial);
 bool finish_download(std::uint32_t serial);

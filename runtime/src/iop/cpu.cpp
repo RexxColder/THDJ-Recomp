@@ -1,4 +1,5 @@
 #include "iop.hpp"
+#include "iop_native.hpp"
 #include "kernel.hpp"
 
 #include <cstdio>
@@ -383,6 +384,9 @@ void execute(Cpu &c, std::int64_t &budget_out) {
     goto step;
 
 block: {
+    // A translated module owns this address: let the native fast path take it before a decoded
+    // block is built for the interpreter.
+    if (native::active() && native::has_code(next)) goto step;
     const std::uint32_t p = phys(next);
     if (p >= 0x00800000u) [[unlikely]] goto step;
     const std::uint32_t q = p & (kRamSize - 1);
@@ -417,6 +421,24 @@ enter: {
     goto *(block_code + e->code);
 }
 step:
+    // The translated units are a fast path inside this same loop.  A unit never calls another guest
+    // function from C++: at a call, a jump or a return it sets c.pc and returns here, so the
+    // scheduler, HLE, interrupts, save states and the interpreter stay exactly where they are.
+    if (native::active() && native::has_code(next)) {
+        SAVE();
+        const std::uint32_t at = next;
+        if (native::run(c, budget)) {
+            LOAD();
+            r[0] = 0;
+            if (kernel::switch_pending()) LEAVE();
+            DISPATCH();
+        }
+        // No unit for this word (a delay slot at a slice boundary, or a word left out of the
+        // translation): run it in the interpreter.  run() left c.pc alone.
+        c.pc = at;
+        c.npc = at + 4;
+    }
+    if (native::active()) native::note_interpreter(next);
     STEP();
 
 // fields of the running block operation's word

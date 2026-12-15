@@ -53,6 +53,8 @@ struct VOutScaled {
 override SCALE: u32 = 1u;  // internal resolution scale (PS2_SCALE, 1..4)
 override SHARP: u32 = 0u;  // PS2_SHARP_2D: narrow bilinear blend on 1:1 2D sprites
 override EDGE_CLAMP: bool = true;  // PS2_SCALE_EDGES: clamp 2D-rect triangle UVs to covered native pixels when upscaled
+override BILINEAR: u32 = 1u;         // PS2_BILINEAR=0: point-sample every texture (BT3-Recomp's Bilinear toggle)
+override FORCE_BILINEAR: u32 = 0u;   // PS2_FORCE_BILINEAR=1: sample every texture bilinear even when the GS asks point
 override ALPHA_ONLY: bool = false;  // the draw that writes only the alpha channel (raw alpha), for shapes that blend with their alpha as the factor
 override PROBE: u32 = 0u;  // PS2_GPU_HW_PROBE (measuring aid, wrong picture): 1 = nearest sampling only
 override DIRECT: bool = false;  // textures are read from graphics memory here instead of from `decoded`
@@ -70,6 +72,11 @@ const F_ATE: u32 = 64u;
 const F_COLCLAMP: u32 = 2048u;
 const F_TCC: u32 = 8192u;
 const F_BILINEAR: u32 = 16384u;
+fn bilinear_on(flags: u32) -> bool {
+    if (BILINEAR == 0u) { return false; }
+    if (FORCE_BILINEAR != 0u) { return true; }
+    return (flags & F_BILINEAR) != 0u;
+}
 const F_AEM: u32 = 32768u;
 const F_FBA: u32 = 4096u;
 const CLUT_ENTRIES: u32 = 512u;
@@ -446,7 +453,7 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
         let upscaled_src = SCALE > 1u && DIRECT && (bounds.x & (1u << 30u)) != 0u;
         let sharp_2d = SHARP != 0u && SCALE > 1u && !upscaled_src && (sp_flags & 8u) != 0u;
         var t: vec4<f32>;
-        if ((flags & F_BILINEAR) == 0u || PROBE == 1u) {
+        if (!bilinear_on(flags) || PROBE == 1u) {
             if (rt_copy) {
                 let wx = wrap_sub(i32(floor(u * f32(SCALE))), sw, mu, minu, maxu);
                 let wy = wrap_sub(i32(floor(vv * f32(SCALE))), sh, mv, minv, maxv);

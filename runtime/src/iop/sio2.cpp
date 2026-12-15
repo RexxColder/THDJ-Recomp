@@ -736,12 +736,15 @@ namespace {
 // run ends while the game is in the middle of a save, or something went wrong) is still written, since it is what the game has,
 // but only after the file it replaces was copied, whatever the time since the last copy: so a whole card is never replaced by a
 // broken one without a copy, and the next run finds the file damaged and goes back to that copy.
-bool write_card_file(Card &c, bool hurry) {
+bool write_card_file(Card &c, bool hurry, bool before_exit = false) {
     const std::string problem = card_problem(c.data.data(), c.data.size());
     static bool said = false;
     if (!problem.empty() && !said) std::fprintf(stderr, "[mc] warning: the card the game has now fails the check (%s); the card file is copied before it is replaced\n", problem.c_str());
     said = said || !problem.empty();
-    if (!hurry || !problem.empty()) back_up(c, !problem.empty());
+    // At the end of a run the card may be in the middle of a logical save (page ECC is right, the file is not
+    // finished). The file it is about to replace is the last whole card: copy it first, even in a hurry, so the
+    // player can go back to it. The 50-frame writer does not pay for this copy on every ordinary save.
+    if (!hurry || !problem.empty() || before_exit) back_up(c, !problem.empty() || before_exit);
     return os::replace_file(c.file, c.data.data(), c.data.size());
 }
 
@@ -779,7 +782,7 @@ void test_hook(Card &c) {
 // Writes the card file if the game changed the card since the last write. In a hurry (Ctrl+C, the console or terminal closing)
 // the card lock is waited for only a moment; a card command that still holds it is in the middle of changing a page, so then
 // the file is not written at all and keeps the last whole card.
-void write_card(bool hurry) {
+void write_card(bool hurry, bool before_exit = false) {
     Card &c = g_card;
     if (!c.present || !c.dirty || c.file.empty()) return;
     std::unique_lock<std::mutex> hold(c.lock, std::defer_lock);
@@ -792,7 +795,7 @@ void write_card(bool hurry) {
     }
     if (!c.dirty.exchange(false)) return;  // another thread wrote it in the meantime
     c.quiet = 0;
-    if (!write_card_file(c, hurry)) {
+    if (!write_card_file(c, hurry, before_exit)) {
         static bool complained = false;
         if (!complained) std::fprintf(stderr, "[mc] cannot write %s (the card stays in memory and is tried again)\n", c.file.c_str());
         complained = true;
@@ -816,7 +819,7 @@ void flush_cards() {
 // the end of the run (the window was closed, the frame limit was reached, the game stopped, Ctrl+C): the card file is written now
 // if the card changed after the last write
 void flush_cards_now(bool hurry) {
-    write_card(hurry);
+    write_card(hurry, true);
     Card &c = g_card;
     const std::uint64_t used = c.reads + c.writes + c.erases;
     if (!hurry && used != c.reported) {  // what the game did with the card, so a log tells at a glance whether it ever saved
@@ -935,6 +938,14 @@ std::uint16_t rumble(int pad) { return pad >= 0 && pad < 2 ? g_feel[pad].rumble.
 
 namespace ps2::iop::sio2 {
 
+// true while the game has changed the card and the 50-frame writer has not put it on the file yet (or a failed
+// write is waiting for its next try). The card data is whole at every page boundary, but a logical save can span
+// many pages and frames; a state copied or loaded in this window would mix two saves.
+bool card_busy() {
+    const Card &c = g_card;
+    return c.present && c.dirty.load(std::memory_order_relaxed);
+}
+
 void state(ps2::state::Stream &s) {
     s.tag("sio2");
     s.pod(g_send3);
@@ -967,6 +978,9 @@ namespace ps2 {
 void flush_memory_card(bool hurry) { iop::sio2::flush_cards_now(hurry); }
 
 bool memory_card_image(std::vector<std::uint8_t> &out, bool wait) { return iop::sio2::card_image(out, wait); }
+
+// true while the card the game has is not the card on the file yet: a state save or load must wait (quick_keys.inc).
+bool memory_card_busy() { return iop::sio2::card_busy(); }
 
 // The crash path of the host (host/main.cpp declares it; see save_card_after_crash above for what it does and returns).
 int save_memory_card_after_crash(const char **where) { return iop::sio2::save_card_after_crash(where); }

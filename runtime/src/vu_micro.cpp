@@ -2,6 +2,7 @@
 
 #include "gs/gif.hpp"
 #include "gs/queue.hpp"
+#include "seam_mesh.hpp"
 #include "vif.hpp"
 #include "vu_jit_web.hpp"
 #include "hw.hpp"
@@ -28,6 +29,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace ps2::vu {
 
@@ -36,6 +38,516 @@ std::uint32_t g_trace_vu1_pc = 0;  // entry of the vector program run last (show
 // The vector program that runs now: its entry, its key and whether it is a compiled one. For the report of a packet that does not end;
 // defined below, where the table of entries is.
 static void current_program(std::uint32_t &entry, std::uint64_t &key, bool &compiled);
+
+// Native render seam, prototype: capture the VU1 entry state and the first XGKICK of one batch, and optionally suppress that batch.
+// PS2_SEAMCAP=<entry hex>,<tops>,<prefix> dumps <prefix>_in.bin/_in_regs.txt (the 16 KiB data memory and the registers before the
+// program runs) and <prefix>_kick.bin/_kick_regs.txt/_kick.txt (the first GIF packet it kicks). PS2_SEAMSKIP=<entry hex>,<tops> does
+// not run the batch at all (no VU1, no XGKICK, no GS draw): the whole-batch skip the seam needs. Both are debug scaffolding; the seam
+// proper lives in seam.cpp when the native draw is wired.
+Vu0Regs *seam_regs_ptr();
+
+namespace seam {
+namespace {
+struct Config {
+    bool cap = false, skip = false, all = false;
+    std::uint32_t cap_entry = 0, cap_tops = 0, skip_entry = 0, skip_tops = 0;
+    std::uint64_t frame = ~0ull;  // optional: only this game frame
+    std::string prefix, all_prefix;
+    bool armed = false, done = false;
+    unsigned kicks = 0, seq = 0;
+    std::uint32_t current_entry = 0, current_tops = 0;
+};
+
+Config &config() {
+    static Config c = [] {
+        Config v;
+        if (const char *s = std::getenv("PS2_SEAMCAP")) {
+            char prefix[512] = {};
+            if (std::sscanf(s, "%x,%u,%511s", &v.cap_entry, &v.cap_tops, prefix) == 3) {
+                v.cap = true;
+                v.prefix = prefix;
+            }
+        }
+        if (const char *s = std::getenv("PS2_SEAMSKIP")) {
+            if (std::sscanf(s, "%x,%u", &v.skip_entry, &v.skip_tops) == 2) v.skip = true;
+        }
+        if (const char *s = std::getenv("PS2_SEAMFRAME")) v.frame = std::strtoull(s, nullptr, 10);
+        if (const char *s = std::getenv("PS2_SEAMALL")) {
+            v.all = true;
+            v.all_prefix = s;
+        }
+        return v;
+    }();
+    return c;
+}
+
+// PS2_SEAMNATIVE=<entry>,<tops>[,<hash>]: the VU1 still runs; the geometry XGKICK is replaced by a host GIF packet built from
+// the captured input mesh and the batch's VU1 constants (vf12..vf15, vf23.w). State packets (the header that carries TEX0/
+// ALPHA/TEST) are passed through unchanged, so the GS state is the control's. The exact-run hash must be in kNativeHashes
+// (validated frames); the optional third field asks for one of them explicitly. The packet equality gate is a second check.
+struct MeshVertex {
+    float pos[3];
+    float uv[2];
+    std::uint32_t rgba;
+    std::uint32_t stpad;
+};
+struct NativeKick {
+    float m[4][4] = {};
+    float proj = 0.0f;
+    int tag_at = -1;
+};
+NativeKick g_native_kick;
+struct NativeBatch {
+    bool valid = false;
+    std::uint32_t entry = 0, tops = 0, list = 0;
+    float m[4][4] = {};
+    float proj = 0.0f;
+    int count = 0;
+    std::uint64_t hash = 0;
+    MeshVertex verts[64] = {};
+};
+NativeBatch &native_batch() {
+    static NativeBatch b;
+    return b;
+}
+// Exact-run whitelist: only runs whose mesh+constants hash was validated against a control frame are
+// replaced. The packet equality gate in native_packet is a second check; neither one is generic.
+constexpr std::uint64_t kNativeHashes[] = {
+    0xC772EE7CB4F71041ull,  // 1P Dharma Dash, frame 22504, 22 vertices
+    0xF2BBC2ED4E46AD48ull,  // 2P, frame 7010, 22 vertices
+    0xFC816DD59116881Cull,  // 2P, frame 7025, 20 vertices
+    0xC16B09AF9B070740ull,  // 2P, frame 7025, 22 vertices (2F40 banner; control == native)
+    0x6206A1A59A062F47ull,  // 2P, frame 7009, 28 vertices
+    0xA364675BBE36A156ull,  // 1P mid, frame 23175, tops 310, 18 vertices (frame-only)
+    0xC4B7C7CB9D6A2FE4ull,  // 1P mid, frame 23175, tops 310, 22 vertices (frame-only)
+    0xF08A1ED113A18EB6ull,  // 1P mid, frame 23175, tops 310, 20 vertices (frame-only)
+};
+bool native_hash_allowed(std::uint64_t h) {
+    for (std::uint64_t v : kNativeHashes) if (v == h) return true;
+    return false;
+}
+// Hashes whose GS state the WebGPU pipeline was validated with (control == GPU, 0 px). A native packet may be validated for a
+// batch whose state the pipeline does not reproduce (an Edinburgh shadow/offscreen batch changed the frame); PS2_SEAMGPU then
+// falls back to the validated native GIF path instead of drawing it. Keep this list exact: no generic state routing.
+constexpr std::uint64_t kGpuHashes[] = {
+    0xC772EE7CB4F71041ull,  // Dharma 1P, frame 22504, 22
+    0xF2BBC2ED4E46AD48ull,  // 2P, frame 7010, 22
+    0xFC816DD59116881Cull,  // 2P, frame 7025, 20
+    0x6206A1A59A062F47ull,  // 2P, frame 7009, 28
+    0xC16B09AF9B070740ull,  // 2P, frame 7025, 22 (2F40 banner)
+    0xA364675BBE36A156ull,  // 1P mid, frame 23175, 18
+    0xC4B7C7CB9D6A2FE4ull,  // 1P mid, frame 23175, 22
+    0xF08A1ED113A18EB6ull,  // 1P mid, frame 23175, 20
+};
+bool gpu_hash_allowed(std::uint64_t h) {
+    for (std::uint64_t v : kGpuHashes) if (v == h) return true;
+    return false;
+}
+std::uint64_t native_expected_hash() {
+    static const std::uint64_t h = [] {
+        const char *s = std::getenv("PS2_SEAMNATIVE");
+        if (!s) s = std::getenv("PS2_SEAMGPU");
+        if (!s) return 0ull;
+        const char *c = std::strchr(s, ',');
+        c = c ? std::strchr(c + 1, ',') : nullptr;
+        return c ? std::strtoull(c + 1, nullptr, 16) : 0ull;
+    }();
+    return h;
+}
+bool native_selected(std::uint32_t entry, std::uint32_t tops) {
+    static const std::uint32_t e = [] {
+        const char *s = std::getenv("PS2_SEAMNATIVE");
+        return s ? static_cast<std::uint32_t>(std::strtoul(s, nullptr, 16)) : ~0u;
+    }();
+    static const std::uint32_t t = [] {
+        const char *s = std::getenv("PS2_SEAMNATIVE");
+        return s && std::strchr(s, ',') ? static_cast<std::uint32_t>(std::strtoul(std::strchr(s, ',') + 1, nullptr, 10)) : ~0u;
+    }();
+    if (e == ~0u) return false;
+    if (config().frame != ~0ull && ps2::frame_count() != config().frame) return false;
+    const std::uint64_t wanted = native_expected_hash();
+    if (wanted != 0 && !native_hash_allowed(wanted)) return false;  // arbitrary hashes are never accepted
+    return entry == e && tops == t;
+}
+
+// PS2_SEAMGPU=<entry>,<tops>[,<hash>]: same gate and whitelist as PS2_SEAMNATIVE, but the validated batch is handed to the
+// WebGPU render pipeline instead of the host GIF packet. Default off; PS2_SEAMNATIVE still works unchanged.
+bool gpu_selected(std::uint32_t entry, std::uint32_t tops) {
+    static const std::uint32_t e = [] {
+        const char *s = std::getenv("PS2_SEAMGPU");
+        return s ? static_cast<std::uint32_t>(std::strtoul(s, nullptr, 16)) : ~0u;
+    }();
+    static const std::uint32_t t = [] {
+        const char *s = std::getenv("PS2_SEAMGPU");
+        return s && std::strchr(s, ',') ? static_cast<std::uint32_t>(std::strtoul(std::strchr(s, ',') + 1, nullptr, 10)) : ~0u;
+    }();
+    if (e == ~0u) return false;
+    if (config().frame != ~0ull && ps2::frame_count() != config().frame) return false;
+    const std::uint64_t wanted = native_expected_hash();
+    if (wanted != 0 && !native_hash_allowed(wanted)) return false;
+    return entry == e && tops == t;
+}
+
+void capture_native(std::uint32_t entry, std::uint32_t tops) {
+    NativeBatch &b = native_batch();
+    b = NativeBatch{};
+    const Vu0Regs &r = *seam_regs_ptr();
+    for (int row = 0; row < 4; ++row) {
+        std::memcpy(b.m[row], &r.vf[12 + row], 16);
+    }
+    b.proj = r.vf[23].w[3];
+    b.entry = entry;
+    b.tops = tops;
+    // Native seam Phase 1 (mesh import, default OFF): if the list a DMA CALL pointed to was imported
+    // and its decoded tag + vertices are byte-identical to what VIF1 unpacked into VU1 memory, use
+    // the imported image as the mesh source. Otherwise keep reading the live VU1 memory.
+    ps2::seam::mesh::Found imported;
+    const bool use_import = ps2::seam::mesh::enabled() && ps2::seam::mesh::find_for_tops(tops, imported, g_vu1_mem);
+    const std::uint8_t *vu_mem = use_import ? imported.image.data() : g_vu1_mem;
+    if (use_import) b.list = imported.list;
+    // The input tag is in VU1 data memory between tops and tops+16; the vertices start on the next qword.
+    int tag = -1;
+    for (int i = 0; i < 17; ++i) {
+        const std::uint32_t *q = reinterpret_cast<const std::uint32_t *>(vu_mem + ((tops + i) & 1023u) * 16);
+        if ((q[0] & 0xFFFF0000u) == 0x34C00000u && (q[1] & 0xFFFF0000u) == 0x303E0000u) {
+            tag = i;
+            break;
+        }
+    }
+    if (tag < 0) return;
+    const std::uint32_t *tq = reinterpret_cast<const std::uint32_t *>(vu_mem + ((tops + tag) & 1023u) * 16);
+    const int count = static_cast<int>(tq[0] & 0x7FFFu);
+    if (count <= 0 || count > 64) return;
+    b.count = count;
+    for (int v = 0; v < count; ++v) {
+        const auto q = [&](int n) {
+            return reinterpret_cast<const std::uint32_t *>(vu_mem + ((tops + tag + 1 + 3 * v + n) & 1023u) * 16);
+        };
+        const std::uint32_t *st = q(0), *rgba = q(1), *xyz = q(2);
+        b.verts[v].uv[0] = static_cast<float>(static_cast<std::int32_t>(st[0])) / 4096.0f;
+        b.verts[v].uv[1] = static_cast<float>(static_cast<std::int32_t>(st[1])) / 4096.0f;
+        b.verts[v].rgba = rgba[3];
+        b.verts[v].stpad = st[3];
+        for (int k = 0; k < 3; ++k) b.verts[v].pos[k] = static_cast<float>(static_cast<std::int32_t>(xyz[k])) / 16.0f;
+    }
+    std::uint64_t h = 1469598103934665603ull;
+    const auto mix = [&](const void *p, std::size_t n) {
+        const auto *c = static_cast<const std::uint8_t *>(p);
+        for (std::size_t i = 0; i < n; ++i) h = (h ^ c[i]) * 1099511628211ull;
+    };
+    mix(b.m, sizeof b.m);
+    mix(&b.proj, sizeof b.proj);
+    mix(&b.count, sizeof b.count);
+    mix(b.verts, sizeof(MeshVertex) * static_cast<std::size_t>(b.count));
+    b.hash = h;
+    b.valid = true;
+    std::fprintf(stderr, "[seam] native batch captured: frame %llu entry 0x%04X tops %u, %d vertices, hash %016llX\n",
+                 static_cast<unsigned long long>(ps2::frame_count()), entry, tops, count, static_cast<unsigned long long>(h));
+    // PS2_SEAMDUMP=<dir>: write the first distinct imported meshes as OBJ (same idea as BT3 seammesh::dumpObj).
+    if (use_import) {
+        if (const char *dir = std::getenv("PS2_SEAMDUMP"); dir && dir[0]) {
+            static std::unordered_set<std::uint64_t> dumped_keys;
+            const std::uint64_t key = (static_cast<std::uint64_t>(b.list) << 32) ^ b.hash;
+            if (dumped_keys.size() < 12 && dumped_keys.insert(key).second) {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                char name[640];
+                std::snprintf(name, sizeof name, "%s/mesh_%08X_%016llX.obj", dir, b.list, static_cast<unsigned long long>(b.hash));
+                if (std::FILE *f = std::fopen(name, "w")) {
+                    std::fprintf(f, "# THDJ seam mesh list 0x%08X hash %016llX %d verts (imported)\n", b.list,
+                                 static_cast<unsigned long long>(b.hash), count);
+                    for (int v = 0; v < count; ++v)
+                        std::fprintf(f, "v %g %g %g\n", b.verts[v].pos[0], b.verts[v].pos[1], b.verts[v].pos[2]);
+                    for (int v = 0; v < count; ++v) std::fprintf(f, "vt %g %g\n", b.verts[v].uv[0], b.verts[v].uv[1]);
+                    for (int v = 2; v < count; ++v) {
+                        const int a = v - 2 + 1, bb = v - 1 + 1, c = v + 1;
+                        if (v & 1) std::fprintf(f, "f %d/%d %d/%d %d/%d\n", bb, bb, a, a, c, c);
+                        else std::fprintf(f, "f %d/%d %d/%d %d/%d\n", a, a, bb, bb, c, c);
+                    }
+                    std::fclose(f);
+                    std::fprintf(stderr, "[seam-mesh] dumped %s (%d verts)\n", name, count);
+                }
+            }
+        }
+    }
+}
+
+bool is_geometry_packet(const std::uint32_t *q) {
+    return (q[0] & 0xFFFF0000u) == 0x34C00000u && (q[1] & 0xFFFF0000u) == 0x303E0000u &&
+           ((q[1] >> 28) & 0xFu) == 3u;
+}
+
+bool native_packet(const std::uint8_t *guest, std::uint32_t guest_qwords, std::vector<std::uint8_t> &out, std::uint32_t &qwords) {
+    NativeBatch &b = native_batch();
+    if (!b.valid) return false;
+    switch (b.count) {
+    case 18: case 20: case 22: case 28: break;
+    default: return false;
+    }
+    if (!native_hash_allowed(b.hash)) {
+        static std::uint64_t rejected = 0;
+        if (rejected++ < 8) std::fprintf(stderr, "[seam] native gate rejected: %d vertices, hash %016llX (not validated)\n", b.count,
+                                          static_cast<unsigned long long>(b.hash));
+        return false;
+    }
+    const std::uint64_t expected = native_expected_hash();
+    if (expected != 0 && b.hash != expected) return false;
+    const std::uint32_t *g = reinterpret_cast<const std::uint32_t *>(guest);
+    // The kick may carry a header/state prefix before the geometry tag (2P 20/28 do: 7/8 qwords). Find the tag; copy the
+    // prefix unchanged so the GS state still arrives, and replace only the geometry after it.
+    int tag_at = -1;
+    for (std::uint32_t i = 0; i + 1 < guest_qwords && i < 24; ++i) {
+        const std::uint32_t *q = g + i * 4;
+        if ((q[0] & 0xFFFF0000u) == 0x34C00000u && (q[1] & 0xFFFF0000u) == 0x303E0000u && ((q[1] >> 28) & 0xFu) == 3u) {
+            tag_at = static_cast<int>(i);
+            break;
+        }
+    }
+    if (tag_at < 0) return false;
+    const std::uint32_t nloop = g[tag_at * 4] & 0x7FFFu;
+    if (static_cast<int>(nloop) != b.count) return false;
+    // Matrices exist in the VU1 registers at the kick.
+    float m[4][4];
+    const Vu0Regs &r = *seam_regs_ptr();
+    for (int row = 0; row < 4; ++row) std::memcpy(m[row], &r.vf[12 + row], 16);
+    float proj = r.vf[23].w[3];
+    const int base = (tag_at + 1) * 4;  // first geometry data word (ST of vertex 0)
+    {
+        const float q0 = *reinterpret_cast<const float *>(guest + (tag_at + 1) * 16 + 8);  // ST.q
+        const MeshVertex &v0 = b.verts[0];
+        const float w0 = m[3][3] + m[0][3] * v0.pos[0] + m[1][3] * v0.pos[1] + m[2][3] * v0.pos[2];
+        if (std::isfinite(q0) && q0 != 0.0f && w0 != 0.0f) proj = q0 * w0;
+    }
+    std::memcpy(g_native_kick.m, m, sizeof m);
+    g_native_kick.proj = proj;
+    g_native_kick.tag_at = tag_at;
+    qwords = static_cast<std::uint32_t>(tag_at) + 1u + 3u * static_cast<std::uint32_t>(b.count);
+    out.assign(static_cast<std::size_t>(qwords) * 16, 0);
+    std::uint32_t *dst = reinterpret_cast<std::uint32_t *>(out.data());
+    std::memcpy(dst, g, static_cast<std::size_t>(tag_at) * 16);        // state/header prefix unchanged
+    std::memcpy(dst + tag_at * 4, g + tag_at * 4, 16);                 // geometry tag (format)
+    dst[tag_at * 4] = (dst[tag_at * 4] & ~0x7FFFu) | static_cast<std::uint32_t>(b.count);
+    for (int v = 0; v < b.count; ++v) {
+        const MeshVertex &vert = b.verts[v];
+        float world[4];
+        for (int row = 0; row < 4; ++row)
+            world[row] = m[3][row] + m[0][row] * vert.pos[0] + m[1][row] * vert.pos[1] + m[2][row] * vert.pos[2];
+        if (world[3] == 0.0f) continue;
+        const float q = proj / world[3];
+        const float vx = world[0] * q, vy = world[1] * q, vz = world[2] * q;
+        const std::uint32_t fx = static_cast<std::uint32_t>(static_cast<std::int32_t>(vx * 16.0f));
+        const std::uint32_t fy = static_cast<std::uint32_t>(static_cast<std::int32_t>(vy * 16.0f));
+        const std::uint32_t fz = static_cast<std::uint32_t>(static_cast<std::int32_t>(vz * 16.0f));
+        if (v == 0 && std::getenv("PS2_SEAMNATIVE_DEBUG"))
+            std::fprintf(stderr, "[seam-native] tag_at %d count %d pos %.3f %.3f %.3f m0 %.3f %.3f %.3f proj %g worldw %g q %.6f fx %08X\n",
+                         tag_at, b.count, vert.pos[0], vert.pos[1], vert.pos[2], m[0][0], m[0][1], m[0][2], proj, world[3], q, fx);
+        const int o = 4 * (tag_at + 1 + 3 * v);
+        const float st[4] = {vert.uv[0] * q, vert.uv[1] * q, q, 0.0f};
+        std::memcpy(dst + o, st, 16);
+        dst[o + 7] = vert.rgba;
+        dst[o + 8] = fx;
+        dst[o + 9] = fy;
+        dst[o + 10] = fz;
+        dst[o + 3] = vert.stpad;
+        dst[o + 11] = 0;
+    }
+    // Safety gate on the geometry only: XYZ exact, ST 1e-6, RGBA exact, against the guest at the same offset.
+    const bool debug = std::getenv("PS2_SEAMNATIVE_DEBUG") != nullptr;
+    static std::uint64_t failures = 0;
+    const bool show = debug && failures < 12;
+    for (int v = 0; v < b.count; ++v) {
+        const int n = 4 * (tag_at + 1 + 3 * v), q = n;
+        for (int k = 8; k <= 10; ++k) {
+            // x and y must match exactly; z (k==10) allows 64 fixed units of quantisation (4 px of depth) only.
+            const std::int64_t d = static_cast<std::int64_t>(dst[q + k]) - static_cast<std::int64_t>(g[q + k]);
+            if ((k <= 9 && d != 0) || (k == 10 && (d < -64 || d > 64))) {
+                if (show) std::fprintf(stderr, "[seam-native] mismatch count %d v%d XYZ[%d] native %08X guest %08X d %lld\n", b.count, v, k - 8, dst[q + k], g[q + k], static_cast<long long>(d));
+                ++failures; return false;
+            }
+        }
+        const float *ns = reinterpret_cast<const float *>(dst + n);
+        const float *gs = reinterpret_cast<const float *>(g + n);
+        for (int k = 0; k < 3; ++k) {
+            if (!(std::fabs(ns[k] - gs[k]) <= 1e-6f)) {
+                if (show) std::fprintf(stderr, "[seam-native] mismatch count %d v%d ST[%d] native %.9g guest %.9g\n", b.count, v, k, ns[k], gs[k]);
+                ++failures; return false;
+            }
+        }
+        if (dst[n + 7] != g[n + 7]) {
+            if (show) std::fprintf(stderr, "[seam-native] mismatch count %d v%d RGBA native %08X guest %08X\n", b.count, v, dst[n + 7], g[n + 7]);
+            ++failures; return false;
+        }
+    }
+    static std::uint64_t accepted = 0;
+    if (++accepted <= 16)
+        std::fprintf(stderr, "[seam] native packet accepted: %d vertices, hash %016llX, tag_at %d, %u qwords\n", b.count,
+                     static_cast<unsigned long long>(b.hash), tag_at, qwords);
+    return true;
+}
+
+// A validated native batch wrapped for the WebGPU path: header (magic, sizes, kick-time transform), the captured input mesh, and
+// the native GIF packet as the fallback. The GS never parses the mesh; gpu::seam_packet draws it and uses the fallback packet if the
+// state is outside what the new pipeline reproduces.
+bool gpu_wrap(const std::vector<std::uint8_t> &native, std::vector<std::uint8_t> &out) {
+    NativeBatch &b = native_batch();
+    if (!b.valid || g_native_kick.tag_at < 0) return false;
+    constexpr std::uint32_t kHeaderWords = 32;  // 8 qwords: magic, sizes, transform
+    const std::uint32_t header_q = kHeaderWords / 4;
+    const std::uint32_t mesh_q = static_cast<std::uint32_t>(b.count) * 2u;  // 8 words = 2 qwords a vertex
+    const std::uint32_t fq = static_cast<std::uint32_t>(native.size() / 16);
+    const std::uint32_t total_q = header_q + mesh_q + fq;
+    out.assign(static_cast<std::size_t>(total_q) * 16, 0);
+    std::uint32_t *w = reinterpret_cast<std::uint32_t *>(out.data());
+    w[0] = 0x5345414Du;  // "SEAM"
+    w[1] = 0x47505531u;  // "GPU1"
+    w[2] = header_q;
+    w[3] = fq;
+    w[4] = static_cast<std::uint32_t>(b.count);
+    w[5] = static_cast<std::uint32_t>(g_native_kick.tag_at);
+    w[6] = 0;
+    w[7] = 0;
+    std::memcpy(&w[8], g_native_kick.m, sizeof g_native_kick.m);
+    std::memcpy(&w[24], &g_native_kick.proj, 4);
+    for (int v = 0; v < b.count; ++v) {
+        std::uint32_t *d = &w[kHeaderWords + v * 8];
+        std::memcpy(d, b.verts[v].pos, 12);
+        std::memcpy(d + 3, b.verts[v].uv, 8);
+        d[5] = b.verts[v].rgba;
+        d[6] = b.verts[v].stpad;
+    }
+    std::memcpy(&w[kHeaderWords + b.count * 8], native.data(), native.size());
+    return true;
+}
+
+void dump_regs(const std::string &path, const Vu0Regs &r) {
+    std::FILE *f = std::fopen(path.c_str(), "w");
+    if (!f) return;
+    for (int i = 0; i < 32; ++i) {
+        float v[4];
+        std::uint32_t w[4];
+        std::memcpy(v, &r.vf[i], 16);
+        std::memcpy(w, &r.vf[i], 16);
+        std::fprintf(f, "vf%02d %g %g %g %g | %08X %08X %08X %08X\n", i, v[0], v[1], v[2], v[3], w[0], w[1], w[2], w[3]);
+    }
+    for (int i = 0; i < 16; ++i) std::fprintf(f, "vi%02d %u 0x%04X\n", i, r.vi[i], r.vi[i]);
+    std::fprintf(f, "acc %08X %08X %08X %08X q %08X p %08X i %u r %08X status %04X clip %06X\n", r.acc.w[0], r.acc.w[1], r.acc.w[2], r.acc.w[3], r.q, r.p, r.i, r.r, r.status, r.clip);
+    std::fclose(f);
+}
+
+void dump_mem(const std::string &path) {
+    std::FILE *f = std::fopen(path.c_str(), "wb");
+    if (!f) return;
+    std::fwrite(g_vu1_mem, 1, sizeof g_vu1_mem, f);
+    std::fclose(f);
+}
+}  // namespace
+
+bool skip(std::uint32_t entry, std::uint32_t tops) {
+    Config &c = config();
+    if (c.frame != ~0ull && ps2::frame_count() != c.frame) return false;
+    return c.skip && entry == c.skip_entry && tops == c.skip_tops;
+}
+
+// PS2_SEAMKICK=<entry>,<tops>: the batch runs, its XGKICK is captured but not sent to the GS. This is the safe development
+// seam: no VU1 memory or state is lost, only the guest draw disappears; the host draw takes its place.
+bool kick_selected(std::uint32_t entry, std::uint32_t tops) {
+    static const std::uint32_t e = [] {
+        const char *s = std::getenv("PS2_SEAMKICK");
+        return s ? static_cast<std::uint32_t>(std::strtoul(s, nullptr, 16)) : ~0u;
+    }();
+    static const std::uint32_t t = [] {
+        const char *s = std::getenv("PS2_SEAMKICK");
+        return s && std::strchr(s, ',') ? static_cast<std::uint32_t>(std::strtoul(std::strchr(s, ',') + 1, nullptr, 10)) : ~0u;
+    }();
+    const bool on = e != ~0u;
+    if (!on) return false;
+    if (config().frame != ~0ull && ps2::frame_count() != config().frame) return false;
+    return entry == e && tops == t;
+}
+
+void arm(std::uint32_t entry, std::uint32_t tops) {
+    Config &c = config();
+    const std::uint64_t frame = ps2::frame_count();
+    if (c.frame != ~0ull && frame != c.frame) return;
+    if (native_selected(entry, tops) || gpu_selected(entry, tops)) {
+        capture_native(entry, tops);
+    } else if (native_batch().valid && (native_batch().entry != entry || native_batch().tops != tops)) {
+        native_batch().valid = false;
+    }
+    if (c.all) {
+        // Every top-level VU1 run of the selected frame, one folder of files per run, for finding a batch by its output packet.
+        if (c.armed) {
+            c.armed = false;
+            c.done = true;
+        }
+        char base[600];
+        std::snprintf(base, sizeof base, "%s_%04u", c.all_prefix.c_str(), c.seq);
+        c.prefix = base;
+        c.current_entry = entry;
+        c.current_tops = tops;
+        ++c.seq;
+        c.armed = true;
+        c.kicks = 0;
+        dump_mem(c.prefix + "_in.bin");
+        dump_regs(c.prefix + "_in_regs.txt", *seam_regs_ptr());
+        std::FILE *f = std::fopen((c.prefix + "_run.txt").c_str(), "w");
+        if (f) {
+            std::fprintf(f, "frame %llu entry 0x%04X tops %u\n", static_cast<unsigned long long>(frame), entry, tops);
+            std::fclose(f);
+        }
+        return;
+    }
+    if (c.armed && (entry != c.cap_entry || tops != c.cap_tops)) c.armed = false;  // the selected batch is over
+    if (!c.cap || c.done || entry != c.cap_entry || tops != c.cap_tops) return;
+    if (c.armed) return;
+    c.armed = true;
+    c.current_entry = entry;
+    c.current_tops = tops;
+    c.kicks = 0;
+    dump_mem(c.prefix + "_in.bin");
+    dump_regs(c.prefix + "_in_regs.txt", *seam_regs_ptr());
+    std::fprintf(stderr, "[seam] captured input at entry 0x%04X tops %u -> %s_in.bin\n", entry, tops, c.prefix.c_str());
+}
+
+void kicked(std::uint32_t address, const std::uint8_t *data, std::uint32_t qwords) {
+    Config &c = config();
+    if (!c.armed) return;
+    char name[700];
+    std::snprintf(name, sizeof name, "%s_kick%02u.bin", c.prefix.c_str(), c.kicks);
+    std::FILE *f = std::fopen(name, "wb");
+    if (f) {
+        std::fwrite(data, 16, qwords, f);
+        std::fclose(f);
+    }
+    std::snprintf(name, sizeof name, "%s_kick%02u.txt", c.prefix.c_str(), c.kicks);
+    f = std::fopen(name, "w");
+    if (f) {
+        std::fprintf(f, "entry 0x%04X tops %u address 0x%03X qwords %u\n", c.current_entry, c.current_tops, address, qwords);
+        std::fclose(f);
+    }
+    if (!c.all) std::fprintf(stderr, "[seam] captured XGKICK #%u at 0x%03X, %u qwords\n", c.kicks, address, qwords);
+    ++c.kicks;
+    c.done = true;
+}
+}  // namespace seam
+
+static bool g_seam_skip_active = false;
+static bool g_seam_kick_suppress = false;
+static bool g_seam_native = false;
+static bool g_seam_gpu = false;
+bool seam_skip(std::uint32_t entry, std::uint32_t tops) {
+    if (seam::skip(entry, tops)) {
+        g_seam_skip_active = true;
+        return true;
+    }
+    return false;
+}
+bool seam_skip_active() { return g_seam_skip_active; }
+void seam_skip_end() { g_seam_skip_active = false; }
+bool seam_kick_suppressed() { return g_seam_kick_suppress; }
+bool seam_native_active() { return g_seam_native; }
+void seam_arm(std::uint32_t entry, std::uint32_t tops) { seam::arm(entry, tops); }
+void seam_kicked(std::uint32_t address, const std::uint8_t *data, std::uint32_t qwords) { seam::kicked(address, data, qwords); }
 
 namespace {
 
@@ -70,6 +582,25 @@ Vu0Regs g_vu1;
 std::uint32_t g_generation[2] = {1, 1};
 std::uint32_t g_top = 0, g_itop = 0;
 std::uint32_t g_vu1_entry = 0;  // where the VU1 program that runs was started (entry())
+// PS2_VU2FF8_AOT: run_fast stops before this address when a pair entry is done by the interpreter slice (see run_entry).
+std::uint32_t g_slice_stop = ~0u;
+
+// PS2_VU2FF8_AOT: the six entries of this scene whose first instruction is IBNE i10 != 0 with BAL vi2 -> 0x3410 in its delay slot.
+// The interpreter slice runs the pair and the subroutine exactly (when the first branch is taken, the instruction at its target is
+// the delay slot of the BAL, not the BAL's own slot: the compiled code does not model that) and stops at the entry that follows,
+// which the build already compiles. The last pair stops at 0x2418 and not at 0x32E0: the compiled copy of the 0x32E0 block issues
+// XGKICK packets that the interpreter does not (runaway packets), and the 0x2418 tail is where the time of the call goes.
+std::uint32_t two_ff8_slice_stop(std::uint32_t pc) {
+    switch (pc & 16383u) {
+    case 0x2FF8u: return 0x3010u;
+    case 0x3088u: return 0x30A0u;
+    case 0x3118u: return 0x3130u;
+    case 0x31A8u: return 0x31C0u;
+    case 0x3238u: return 0x3250u;
+    case 0x32C8u: return 0x2418u;
+    default: return ~0u;
+    }
+}
 
 struct QDelay {
     std::uint32_t generation = 0, start = 0, value = 0;
@@ -570,8 +1101,54 @@ void xgkick(Unit &u, std::uint32_t address) {
     }
     g_kicks[g_kick_count++ & 7u] = KickNote{first, count, g_trace_vu1_pc & 16383u, cut || !done};
     if (count) {
-        if (first + count <= qwords) gif::transfer(1, u.data + first * 16, count);
-        else xgkick_wrapped(u, first, count);
+        const std::uint8_t *packet = u.data + first * 16;
+        std::uint8_t wrap[16 * 1024 + 16];
+        if (first + count > qwords) {
+            const std::uint32_t head = qwords - first;
+            std::memcpy(wrap, u.data + first * 16, head * 16);
+            std::memcpy(wrap + head * 16, u.data, (count - head) * 16);
+            packet = wrap;
+        }
+        seam_kicked(first, packet, count);
+        if (seam_native_active()) {
+            const std::uint32_t *tag = reinterpret_cast<const std::uint32_t *>(packet);
+            if (std::getenv("PS2_SEAMNATIVE_DEBUG") && count >= 4)
+                std::fprintf(stderr, "[seam-native] xgkick count %u tag %08X %08X %08X %08X\n", count, tag[0], tag[1], tag[2], tag[3]);
+            if (const char *dp = std::getenv("PS2_SEAMNATIVE_DUMP")) {
+                char name[600];
+                std::snprintf(name, sizeof name, "%s_%u.bin", dp, count);
+                if (std::FILE *f = std::fopen(name, "wb")) { std::fwrite(packet, 16, count, f); std::fclose(f); }
+            }
+            {
+                std::vector<std::uint8_t> native;
+                std::uint32_t nq = 0;
+                if (seam::native_packet(packet, count, native, nq)) {
+                    if (g_seam_gpu) {
+                        if (!seam::gpu_hash_allowed(seam::native_batch().hash)) {
+                            static std::uint64_t not_gpu = 0;
+                            if (++not_gpu <= 8)
+                                std::fprintf(stderr, "[seam] hash %016llX is native-validated but not GPU-validated; using the native GIF path\n",
+                                             static_cast<unsigned long long>(seam::native_batch().hash));
+                        } else {
+                        std::vector<std::uint8_t> gpu;
+                        if (seam::gpu_wrap(native, gpu)) {
+                            static std::uint64_t gpu_draws = 0;
+                            if (++gpu_draws <= 16 || gpu_draws % 100 == 0)
+                                std::fprintf(stderr, "[seam] native GPU XGKICK: %zu qwords, %llu draws\n", gpu.size() / 16, static_cast<unsigned long long>(gpu_draws));
+                            gif::transfer_seam(gpu.data(), static_cast<std::uint32_t>(gpu.size() / 16));
+                            return;
+                        }
+                        }
+                    }
+                    static std::uint64_t native_draws = 0;
+                    if (++native_draws <= 16 || native_draws % 100 == 0)
+                        std::fprintf(stderr, "[seam] native XGKICK replaced: %u qwords, %llu draws\n", nq, static_cast<unsigned long long>(native_draws));
+                    gif::transfer(1, native.data(), nq);
+                    return;
+                }
+            }
+        }
+        if (!seam_kick_suppressed()) gif::transfer(1, packet, count);
     }
     // More than the whole memory is never a real packet: the GIF met a "tag" that is not one. The packet ends with this kick, as the
     // console's next XGKICK starts a packet of its own (gif::end_runaway_kick).
@@ -1183,6 +1760,21 @@ void interpret(int unit, std::uint32_t pc) {
         run_reference(unit, pc);
         return;
     }
+    if (!g_chaining) {
+        // A new batch starts: the previous one (if it was skipped) is over, so its MSCNT follow-ups stop being ignored.
+        g_seam_kick_suppress = seam::kick_selected(pc & 16383u, g_top);
+        g_seam_gpu = seam::gpu_selected(pc & 16383u, g_top);
+        g_seam_native = seam::native_selected(pc & 16383u, g_top) || g_seam_gpu;
+        if (!seam::skip(pc & 16383u, g_top)) seam_skip_end();
+        // The seam sees the batch where the VIF starts the program: entry + the TOP its UNPACKs wrote (the whole batch, never a
+        // microprogram halfway through).
+        if (seam_skip(pc & 16383u, g_top)) {
+            static std::uint64_t skipped = 0;
+            if (++skipped == 1 || skipped % 1000 == 0) std::fprintf(stderr, "[seam] skipped %llu VU1 batches (entry 0x%04X tops %u)\n", static_cast<unsigned long long>(skipped), pc & 16383u, g_top);
+            return;
+        }
+        seam_arm(pc & 16383u, g_top);
+    }
     if (g_chaining) {
         g_chained = pc;
         return;
@@ -1283,6 +1875,27 @@ void run_entry(int unit, std::uint32_t pc) {
     static std::unordered_map<std::uint32_t, std::uint64_t> misses;
     if (unit == 1 && !interpret_only) {
         if (live::ready()) install_live();
+        // PS2_VU2FF8_AOT: an entry whose delay slot is the BAL to 0x3410: the interpreter runs the pair and the subroutine exactly
+        // and stops at the block the subroutine returns to (0x3010, 0x30A0, ...), which the build already compiles. The rest of the
+        // call then runs in compiled code; without PS2_VU2FF8_AOT nothing of this is reached.
+        static const bool two_ff8_aot = [] {
+            const char *v = std::getenv("PS2_VU2FF8_AOT");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        static std::uint64_t two_ff8_slices = 0;
+        if (two_ff8_aot) {
+            const std::uint32_t stop = two_ff8_slice_stop(pc);
+            if (stop != ~0u) {
+                g_slice_stop = stop;
+                g_vu1_entry = pc & 16383u;
+                run_fast(1, pc & 16383u);
+                g_slice_stop = ~0u;
+                ++two_ff8_slices;
+                if (count && two_ff8_slices % 5000 == 0) std::fprintf(stderr, "[vu1] 2ff8 slices %llu\n", static_cast<unsigned long long>(two_ff8_slices));
+                if ((g_vu1.tpc & 16383u) == stop) g_chained = stop;
+                return;
+            }
+        }
         const ProgramFn fn = lookup(pc);
         if (fn) {
             g_vu1_entry = pc & 16383u;
@@ -1471,6 +2084,16 @@ void run_fast(int n, std::uint32_t address) {
     BranchView view;
     for (std::uint32_t steps = 0; steps < 1'000'000; ++steps, ++total) {
         if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
+        // PS2_VU2FF8_AOT: the interpreter slice of a pair entry stops before the block it returns to, which the compiled chain runs.
+        if (n == 1 && g_slice_stop != ~0u && (pc & u.code_mask) == g_slice_stop) {
+            if (u.xgkick_pending) {
+                u.xgkick_pending = false;
+                if (g_check_kicks) g_check_kicks->push_back(u.xgkick_addr);
+                xgkick(u, u.xgkick_addr);
+            }
+            r.tpc = pc;
+            return;
+        }
         std::uint32_t lo, hi;
         std::memcpy(&lo, u.code + pc, 4);
         std::memcpy(&hi, u.code + pc + 4, 4);
@@ -1713,6 +2336,8 @@ void run_reference(int n, std::uint32_t address) {
     }
 }
 
+Vu0Regs *seam_regs_ptr() { return &g_vu1; }
+
 }
 
 namespace ps2 {
@@ -1723,6 +2348,8 @@ void vcallms(Cpu &, std::uint32_t address) { vu::run(0, address); }
 
 // A build with no compiled vector programs (the table is only made when there are some) still says so in the log head.
 __attribute__((weak)) void register_generated_vu() { ps2::vu::register_programs(nullptr, 0); }
+// A build without the optional 0x2FF8 table (host/main.cpp calls it): nothing to register.
+__attribute__((weak)) void register_generated_vu_2ff8() {}
 
 namespace ps2::vu {
 

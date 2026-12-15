@@ -11,6 +11,7 @@
 
 #include "big_stack_thread.hpp"
 #ifdef PS2_WINDOW
+#include "frontend.hpp"
 #include "window.hpp"
 #endif
 #ifdef PS2_PROFILE
@@ -70,6 +71,7 @@ extern char **environ;  // the process's environment, read once for the log head
 
 void register_generated_code();
 void register_generated_vu();
+void register_generated_vu_2ff8();
 
 namespace {
 
@@ -111,14 +113,24 @@ std::string disc_serial(const std::string &path) {
     return name.substr(0, 4) + "-" + name.substr(5, 3) + name.substr(9, 2);
 }
 
-int usage() {
-    std::fprintf(stderr,
+void print_usage(std::FILE *out) {
+    std::fprintf(out,
                  "usage: ps2run [elf] [--arg text]... [--frames n] [--ntsc] [--misses file]\n"
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
-                 "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
+                 "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n"
+                 "              [--frontend [--settings file]]\n"
+                 "\n"
+                 "  --frontend        the runner's own first screen (Jugar / Configuracion / Salir); Jugar boots the game in the\n"
+                 "                    same window and process. It reads the launcher's settings.json for paths, window and environment.\n"
+                 "  --settings file   the settings.json --frontend reads (default: settings.json beside ps2run, then launcher/settings.json).\n"
+                 "  --help            this text.\n");
+}
+
+int usage() {
+    print_usage(stderr);
     return 2;
 }
 
@@ -761,6 +773,110 @@ int main(int argc, char **argv) {
         argv = utf8_argv.data();
     }
 #endif
+    // --help: print the options and leave. The GTK4 launcher asks for this text and greps it for --frontend / --settings.
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            print_usage(stdout);
+            return 0;
+        }
+
+    // --frontend: the runner's own first screen. The two options belong to it, not to the game, so they are taken out of argv
+    // before anything else reads it; the game's own arguments then come from settings.json exactly as the GTK4 launcher would
+    // have passed them. Without --frontend nothing here runs and the command line behaves as it always did.
+    bool frontend = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--frontend") == 0) frontend = true;
+#ifdef PS2_WINDOW
+    frontend::Settings frontend_settings;
+    frontend::MenuState frontend_state;
+#endif
+    std::vector<std::string> frontend_args;
+    std::vector<char *> frontend_argv;
+    std::string frontend_settings_arg;
+    if (frontend) {
+        std::vector<std::string> kept;
+        kept.reserve(static_cast<std::size_t>(argc) + 8);
+        for (int i = 0; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (i > 0 && a == "--frontend") continue;
+            if (i > 0 && a == "--settings") {
+                if (i + 1 >= argc) {
+                    std::fprintf(stderr, "--settings needs the path of settings.json\n");
+                    return 2;
+                }
+                frontend_settings_arg = argv[++i];
+                continue;
+            }
+            kept.push_back(a);
+        }
+#ifndef PS2_WINDOW
+        std::fprintf(stderr, "--frontend needs a build with the window (SDL2)\n");
+        return 1;
+#else
+        const std::string exe_dir = frontend::executable_dir();
+        const std::string settings_file = frontend::find_settings(exe_dir, frontend_settings_arg);
+        frontend::load_settings(settings_file, frontend_settings);
+        if (!frontend_settings.file.empty()) frontend::apply_environment(frontend_settings, frontend_settings.profile);
+        frontend::init(frontend_settings, frontend_state);
+        if (ps2::os::env("PS2_WINDOW_TITLE").empty()) ps2::os::set_env("PS2_WINDOW_TITLE", "Tony Hawk's Downhill Jam");
+        if (!frontend_settings.file.empty() && !frontend_settings.window)
+            std::fprintf(stderr, "[frontend] settings say window=false, but the front-end needs the window: starting windowed\n");
+
+        frontend_args.push_back(kept.empty() ? "ps2run" : kept[0]);
+        const auto option_given = [&](const char *name) {
+            for (std::size_t i = 1; i < kept.size(); ++i)
+                if (kept[i] == name) return true;
+            return false;
+        };
+        // The game, as the launcher would name it: the ELF when there is one (the disc is still passed through for its files),
+        // else the disc alone. A positional left by the user wins over settings.json, as a command line should.
+        const bool positional = kept.size() > 1 && !kept[1].empty() && kept[1][0] != '-';
+        if (positional) frontend_args.push_back(kept[1]);
+        else if (!frontend_settings.elf.empty()) frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.elf));
+        else if (!frontend_settings.disc.empty()) {
+            frontend_args.push_back("--disc");
+            frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.disc));
+        } else {
+            std::fprintf(stderr, "--frontend: settings.json names no elf or disc, and no game was given on the command line\n");
+            return 1;
+        }
+        const std::size_t rest_from = positional ? 2 : 1;
+        for (std::size_t i = rest_from; i < kept.size(); ++i) frontend_args.push_back(kept[i]);
+        if (!option_given("--disc") && !frontend_settings.disc.empty()) {
+            frontend_args.push_back("--disc");
+            frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.disc));
+        }
+        if (!option_given("--game-dir") && !frontend_settings.game_dir.empty()) {
+            frontend_args.push_back("--game-dir");
+            frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.game_dir));
+        }
+        if (!option_given("--memcard") && !frontend_settings.memcard.empty()) {
+            frontend_args.push_back("--memcard");
+            frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.memcard));
+        }
+        if (!option_given("--load-state") && !frontend_settings.load_state.empty()) {
+            frontend_args.push_back("--load-state");
+            frontend_args.push_back(frontend_settings.load_state == "newest" ? frontend_settings.load_state
+                                                                             : frontend::resolved(frontend_settings, frontend_settings.load_state));
+        }
+        if (!option_given("--window") && !option_given("--fullscreen"))
+            frontend_args.push_back(frontend_settings.fullscreen ? "--fullscreen" : "--window");
+        if (!option_given("--widescreen") && frontend_settings.widescreen) frontend_args.push_back("--widescreen");
+        // The front-end's switches must be the ones the game will actually get: an explicit --fullscreen/--window or
+        // --widescreen on the command line wins over settings.json, as it does for the game itself.
+        frontend_state.fullscreen = option_given("--fullscreen");
+        frontend_state.widescreen = frontend_settings.widescreen || option_given("--widescreen");
+        for (std::string &a : frontend_args) frontend_argv.push_back(a.data());
+        frontend_argv.push_back(nullptr);
+        argc = static_cast<int>(frontend_args.size());
+        argv = frontend_argv.data();
+        const std::string boot_target = positional ? kept[1]
+                                                   : (!frontend_settings.elf.empty() ? frontend_settings.elf : frontend_settings.disc);
+        std::fprintf(stderr, "[frontend] settings %s; booting %s\n", frontend_settings.file.empty() ? "(none)" : frontend_settings.file.c_str(),
+                     boot_target.empty() ? "(from the command line)" : boot_target.c_str());
+#endif
+    }
+
     // A game packed into this very file (tools/ps2_disc_toolkit bundle) starts with no program: the disc comes from
     // the file itself and the saves go beside it. Any option after the name still works (--frames, --window, ...).
     ps2::disc::SelfBundleInfo bundle_info;
@@ -994,6 +1110,9 @@ int main(int argc, char **argv) {
     if (window && ps2::os::env("PS2_WINDOW_TITLE").empty())
         if (const std::string serial = disc_serial(program_location); !serial.empty()) ps2::os::set_env("PS2_WINDOW_TITLE", serial);
     if (window && !open_window(fullscreen)) return 1;
+    // --frontend: the first screen over this same window. PLAY returns here and the rest of main boots the game in it; SALIR
+    // closes the window and ends the program from run_frontend (0 is a clean exit, not an error).
+    if (window && frontend && !run_frontend(frontend_settings, frontend_state)) return 0;
     if (window) ps2::crash::enter_thread(ps2::crash::Thread::Gpu);  // this thread shows the pictures from now on
 #endif
     // Vector programs the build does not know are compiled in the background while the game runs (docs/vu-live.md). On in a window,
@@ -1010,6 +1129,7 @@ int main(int argc, char **argv) {
     }
     register_generated_code();
     register_generated_vu();
+    register_generated_vu_2ff8();
     // Main processor code the build does not know (code a game copies into a window while it runs) is translated and compiled on the
     // spot, the game waiting (docs/ee-live.md). On in a window, off in headless runs unless PS2_EE_LIVE asks (a headless run is how
     // port.sh explores, and it wants the stop): PS2_EE_LIVE=1 (or a folder for the compiled libraries), PS2_EE_LIVE=0 switches it off.

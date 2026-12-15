@@ -19,6 +19,7 @@
 
 void register_generated_code();
 void register_generated_vu();
+void register_generated_vu_2ff8();
 
 EM_JS_DEPS(ps2web, "$stringToNewUTF8,$UTF8ToString");
 
@@ -415,6 +416,7 @@ int main(int argc, char **argv) {
     ps2::read_switches();  // the switches the runtime tests as plain flags
     register_generated_code();
     register_generated_vu();
+    register_generated_vu_2ff8();
 
     ps2::init_graphics();
     const bool no_surface = EM_ASM_INT({ return Module.noSurface ? 1 : 0; });

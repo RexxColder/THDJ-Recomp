@@ -16,6 +16,9 @@ void state(ps2::state::Stream &s);
 void reset();
 void stats();
 void transfer(int path, const std::uint8_t *data, std::uint32_t qwc);
+// A validated native batch for the seam WebGPU path (PS2_SEAMGPU): a private message that is not scanned as a GIF packet and is
+// handed to gpu::seam_packet on the drawing thread, in the stream order of the state packet before it.
+void transfer_seam(const std::uint8_t *data, std::uint32_t qwc);
 // qwc quadwords of image data that are a depth download's bytes sent back unchanged, as a ticket instead of the bytes (gs.cpp):
 // VIF1 DIRECT data whose DMA came straight from those bytes, on the thread that runs VIF1 for real (vif.cpp).
 void transfer_ticket(int path, const gs::TripTicket &ticket, std::uint32_t qwc);
@@ -29,6 +32,7 @@ std::uint32_t read(std::uint32_t a);
 void write(std::uint32_t a, std::uint32_t v);
 // MSKPATH3 from VIF1, reported back to the EE in GIF_STAT.M3P
 void set_path3_masked(bool masked);
+bool path3_masked();
 // Forgets PATH3 data held back by the mask, on the thread that holds it
 void drop_held();
 // VIF1 has run out of work (its DMA ended), so an unmasked PATH3 has the GIF to itself

@@ -1,7 +1,8 @@
 // No game data: every UNPACK form (V1 to V4, 32/16/8 bits, V4-5, signed and unsigned), with and without the write mask, under every
 // STMOD (none, offset, difference, keep row) and write cycle (normal, skipping, filling), fed through the VIF and compared with a plain
 // lane-by-lane model of the unpack rules, on both units. The VIF has fast forms for the common cases; this checks they write exactly
-// what the lane-by-lane rules write, the row registers included (a later UNPACK in offset mode shows them).
+// what the lane-by-lane rules write, the row registers included (a later UNPACK in offset mode shows them). V4-5 ignores STMOD (it
+// always writes the colour as mode 0; only the mask applies), as the hardware, PCSX2 and BT3-Recomp do.
 // Build and run: ninja ps2vifunpacktest && build/<dir>/ps2vifunpacktest
 #include "hw.hpp"
 #include "vif.hpp"
@@ -44,6 +45,7 @@ struct Model {
             return raw;
         };
         std::uint32_t cyc = 0;
+        const std::uint32_t vmode = (vn == 3 && vl == 3) ? 0u : mode;  // V4-5 does not support STMOD
         for (std::uint32_t n = 0; n < num; ++n) {
             const bool fill = w > c && cyc >= c;
             std::uint32_t v[4] = {};
@@ -65,9 +67,9 @@ struct Model {
                 if (m == 3) continue;
                 if (m == 1) out = row[j];
                 else if (m == 2) out = col[r];
-                else if (mode == 1) out = v[j] + row[j];
-                else if (mode == 2) out = row[j] = v[j] + row[j];
-                else if (mode == 3) out = row[j] = v[j];
+                else if (vmode == 1) out = v[j] + row[j];
+                else if (vmode == 2) out = row[j] = v[j] + row[j];
+                else if (vmode == 3) out = row[j] = v[j];
                 else out = v[j];
                 std::memcpy(&mem[(addr % wrap) * 16 + j * 4], &out, 4);
             }

@@ -21,6 +21,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace ps2::kernel {
@@ -34,7 +35,7 @@ namespace {
 enum Status { kRun = 1, kReady = 2, kWait = 4, kSuspend = 8, kWaitSuspend = 12, kDormant = 16 };
 // kWaitPace: held by the picture pace (ps2/pace.hpp) until the vertical blank in wait_id. On a PS2 the thread would still be
 // working, so the game sees it as ready, never as waiting.
-enum WaitType { kWaitNone, kWaitSleep, kWaitSema, kWaitPace };
+enum WaitType { kWaitNone, kWaitSleep, kWaitSema, kWaitPace, kWaitWord };
 
 constexpr std::uint32_t kKernelStackTop = 0x00080000u;
 constexpr std::uint32_t kSyscallTable = 0x00001800u;
@@ -130,6 +131,11 @@ bool g_reschedule = false;
 std::vector<int> g_pending_alarms;
 std::uint32_t g_vsync_flag = 0, g_vsync_data = 0;
 std::uint32_t g_osd_config = 0;
+// The second OSD configuration block (GetOsdConfigParam2 / SetOsdConfigParam2): a 128-byte buffer, as the console keeps it
+// (ps2sdk ee/kernel/src/osdsrc/src/osd.c). All zeros until a program writes it, or the language option sets version/language.
+std::uint8_t g_osd_config2[128] = {};
+// Handler ids paused by DisableIntcHandler/DisableDmacHandler; kept out of the Handler struct so older save states keep their layout.
+std::set<int> g_disabled_handlers;
 // The picture pace (ps2/pace.hpp). A hold that is due is noted here and served at the next safe point (service()), where the
 // thread's place in its code is exact: the thread that changed the shown buffer, or, for a change made in an interrupt handler,
 // the thread that runs after the handler (-1 until then). g_pace_until is 0 when no hold is due.
@@ -219,6 +225,17 @@ void block_current(Cpu &c, WaitType type, int id) {
     reschedule(c);
 }
 
+// A translated loop that polls a guest word (kernel::wait_guest_word): the thread sleeps until service() finds
+// the word at zero. Consecutive blocks are capped so a real hang still reaches the guest's own timeout.
+constexpr std::uint16_t kWordWaitLimit = 120;
+// THDJ's own asynchronous I/O (async SifCmd): 16 request slots and two 16-entry rows of completion
+// callbacks. The main thread's polling loop advances it; keep this many entries free before letting
+// that thread sleep (wait_guest_word), because the rows are pushed without a bounds check (0x121310)
+// and a lost completion leaves a slot waiting for ever (0x123FE0, counters +0x40/+0x14C).
+constexpr std::uint32_t kGameAsyncBusy = 8;
+std::uint16_t g_word_blocks[256];
+std::uint32_t g_word_address = 0;  // the word a thread watches (libgraph's GS queue); 0 when none
+
 void release(Thread &t, std::int64_t result) {
     t.wait = kWaitNone;
     t.context.r[2].sd[0] = result;
@@ -305,7 +322,7 @@ void run_intc(Cpu &c, unsigned cause) {
         return;
     }
     for (const Handler &h : handlers) {
-        if (h.cause != cause) continue;
+        if (h.cause != cause || g_disabled_handlers.count(h.id)) continue;
         const std::int32_t result = static_cast<std::int32_t>(run_guest(c, Routine::kIntc, cause, h.address, cause, h.arg, 0, h.gp));
         if (result < 0) break;
     }
@@ -321,7 +338,7 @@ void run_dmac(Cpu &c, unsigned channel) {
         return;
     }
     for (const Handler &h : handlers) {
-        if (h.cause != channel) continue;
+        if (h.cause != channel || g_disabled_handlers.count(h.id)) continue;
         const std::int32_t result = static_cast<std::int32_t>(run_guest(c, Routine::kDmac, channel, h.address, channel, h.arg, 0, h.gp));
         if (result < 0) break;
     }
@@ -388,7 +405,7 @@ void run_traced(Cpu &c, bool dmac, unsigned cause, const std::vector<Handler> &h
     ++n.delivered;
     const char *kind = dmac ? "DMAC" : "INTC";
     int total = 0;
-    for (const Handler &h : handlers) total += h.cause == cause;
+    for (const Handler &h : handlers) total += h.cause == cause && !g_disabled_handlers.count(h.id);
     if (!total) {
         ++n.nohandler;
         if (irq_say(n.nohandler))
@@ -398,7 +415,7 @@ void run_traced(Cpu &c, bool dmac, unsigned cause, const std::vector<Handler> &h
     }
     int at = 0;
     for (const Handler &h : handlers) {
-        if (h.cause != cause) continue;
+        if (h.cause != cause || g_disabled_handlers.count(h.id)) continue;
         ++at;
         const std::int32_t result = static_cast<std::int32_t>(run_guest(c, dmac ? Routine::kDmac : Routine::kIntc, cause, h.address, cause, h.arg, 0, h.gp));
         HandlerStat &st = g_irq_handler[h.id];
@@ -477,6 +494,22 @@ void remove_handler(Cpu &c, std::vector<Handler> &list, bool dmac) {
     // The console returns the handler id when it removed a handler and a negative number when there was none. Silent Hill 2's
     // film player depends on it: it re-enables the vertical blank interrupt only when the removal returned non-zero.
     ret(c, found ? id : -1);
+}
+
+// EnableIntcHandler/DisableIntcHandler and EnableDmacHandler/DisableDmacHandler: pause or resume one installed handler without
+// removing it from its cause's chain. ps2sdk passes the handler id; the kernel parameter names call it a cause, and BT3-Recomp
+// reads it from $a1 like RemoveIntcHandler, so either argument that names an installed handler is accepted.
+void set_handler_enabled(Cpu &c, std::vector<Handler> &list, bool enable) {
+    const auto known = [&](int id) {
+        return id > 0 && std::any_of(list.begin(), list.end(), [&](const Handler &h) { return h.id == id; });
+    };
+    int id = static_cast<int>(arg(c, 1));
+    if (!known(id)) id = static_cast<int>(arg(c, 0));
+    if (known(id)) {
+        if (enable) g_disabled_handlers.erase(id);
+        else g_disabled_handlers.insert(id);
+    }
+    ret(c, 0);
 }
 
 void fire_alarm(int id);
@@ -630,12 +663,79 @@ const char *syscall_name(std::uint32_t n);
 
 }
 
+// Blocks a thread that polls `address` while it is not zero, and returns true when it blocked. The caller must
+// return from its translated unit with c.pc = resume_pc | kUnwind; the thread resumes at resume_pc when
+// service() sees the word at zero, or at the next refresh in any case.
+bool wait_guest_word(Cpu &c, std::uint32_t address, std::uint32_t resume_pc) {
+    static const bool off = std::getenv("PS2_NO_WAIT_WORD") != nullptr;  // A/B: run the guest's own polling loop
+    static const bool trace = std::getenv("PS2_TRACE_WAIT_WORD") != nullptr;
+    if (off || g_in_handler || halted()) return false;
+    Thread *t = current();
+    if (!t || t->status != kRun) return false;
+    const unsigned slot = static_cast<unsigned>(t->id) & 255u;
+    if (ld32(address) == 0) {
+        g_word_blocks[slot] = 0;
+        return false;
+    }
+    // THDJ: the game keeps its own asynchronous I/O: 16 request slots (0x3D0F18 counts the ones in
+    // flight) and two 16-entry rows of completion callbacks (0x3D0F28 and 0x3D0F2C). The main
+    // thread's polling loop is what advances it (0x31D638 and the game's own 0x1210E0, which also
+    // pumps the WAD/CD stream); a slot waits for its busy counters +0x40/+0x14C (0x123FE0) and the
+    // completions arrive through that loop. When the pool or a callback row is (nearly) full,
+    // sleeping here starves the completions and the game waits for a counter nothing will lower.
+    // Keep the guest's polling loop in that case; normal play uses one slot and no callbacks, so it
+    // still gets the sleep and its speed-up.
+    if (address == 0x004E6038u) {
+        static const bool guard = std::getenv("PS2_NO_WAIT_WORD_GUARD") == nullptr;  // A/B: force the old always-sleep
+        const std::uint32_t slots = ld32(0x003D0F18u), row0 = ld32(0x003D0F28u), row1 = ld32(0x003D0F2Cu);
+        if (guard && (slots >= kGameAsyncBusy || row0 >= kGameAsyncBusy || row1 >= kGameAsyncBusy)) {
+            if (trace)
+                std::fprintf(stderr, "[wait] f%llu t%d no block 0x%08X: game async busy (slots %u, callbacks %u/%u)\n",
+                             static_cast<unsigned long long>(frame_count()), t->id, address, slots, row0, row1);
+            g_word_blocks[slot] = 0;
+            return false;
+        }
+    }
+    if (g_word_blocks[slot] >= kWordWaitLimit) return false;  // not draining: let the guest's own timeout run
+    ++g_word_blocks[slot];
+    if (trace) std::fprintf(stderr, "[wait] f%llu t%d block 0x%08X (%u)\n", static_cast<unsigned long long>(frame_count()), t->id, address, g_word_blocks[slot]);
+    g_word_address = address;
+    c.pc = resume_pc;
+    block_current(c, kWaitWord, static_cast<int>(address));
+    return true;
+}
+
+// Wakes the threads blocked on a guest word once it is zero. Called once per service(), after the handlers, so
+// a handler (or the game itself) clearing the word lets the thread go on without waiting for a refresh.
+static void wake_word_waiters(bool at_refresh = false) {
+    static const bool trace = std::getenv("PS2_TRACE_WAIT_WORD") != nullptr;
+    for (auto &[id, t] : g_threads) {
+        if (t.wait != kWaitWord) continue;
+        if (!at_refresh && ld32(static_cast<std::uint32_t>(t.wait_id)) != 0) continue;
+        if (trace)
+            std::fprintf(stderr, "[wait] f%llu t%d released 0x%08X%s\n", static_cast<unsigned long long>(frame_count()), t.id,
+                         static_cast<std::uint32_t>(t.wait_id), at_refresh ? " (refresh)" : "");
+        t.wait = kWaitNone;
+        if (!at_refresh) {
+            g_word_blocks[static_cast<unsigned>(t.id) & 255u] = 0;  // a real release
+            if (g_word_address == static_cast<std::uint32_t>(t.wait_id)) g_word_address = 0;
+        }
+        if (t.status == kWaitSuspend) {
+            t.status = kSuspend;
+            g_reschedule = true;
+        } else {
+            make_ready(t);
+        }
+    }
+}
+
 void reset() {
     g_threads.clear();
     g_semas.clear();
     index_semas();
     g_intc_handlers.clear();
     g_dmac_handlers.clear();
+    g_disabled_handlers.clear();
     g_irq_handler.clear();
     std::memset(g_irq_calls, 0, sizeof g_irq_calls);
     for (auto &row : g_irq_count)
@@ -645,6 +745,8 @@ void reset() {
     g_next_handler = 1;
     g_in_handler = g_reschedule = false;
     g_pending_alarms.clear();
+    std::memset(g_word_blocks, 0, sizeof g_word_blocks);
+    g_word_address = 0;
     g_pace.have_last = false;
     g_pace.film_until = 0;
     g_pace_until = 0;
@@ -659,6 +761,11 @@ void reset() {
     unsigned language = g_options.language & 31u;
     if (const char *text = std::getenv("PS2_LANGUAGE"); text && !language) language = static_cast<unsigned>(std::strtoul(text, nullptr, 10)) & 31u;
     g_osd_config = (g_options.widescreen ? 2u << 1 : 0u) | (language ? (1u << 4) | (2u << 13) | (language << 16) : 0u);
+    std::memset(g_osd_config2, 0, sizeof g_osd_config2);
+    if (language) {  // Config2Param bytes: format, flags, version (2 = OSD2 with extended languages), language
+        g_osd_config2[2] = 2;
+        g_osd_config2[3] = static_cast<std::uint8_t>(language);
+    }
     std::memset(g_ram + kSyscallTable, 0, 0x400);
 }
 
@@ -746,6 +853,18 @@ void service(Cpu &c) {
             else run_intc(c, static_cast<unsigned>(std::countr_zero(pending)));
         }
     }
+    if (g_word_address && ld32(g_word_address) == 0) {  // the word emptied while the thread was not waiting: clear the cap
+        std::memset(g_word_blocks, 0, sizeof g_word_blocks);
+        g_word_address = 0;
+    }
+    // THDJ: the game's asynchronous I/O is advanced by the main thread's polling loop. If that system
+    // is busy while the thread that runs it sleeps in wait_guest_word, wake it now instead of at the
+    // next refresh: it will re-check the guard above and keep the guest loop running.
+    static const bool guard = std::getenv("PS2_NO_WAIT_WORD_GUARD") == nullptr;
+    if (guard && g_word_address &&
+        (ld32(0x003D0F18u) >= kGameAsyncBusy || ld32(0x003D0F28u) >= kGameAsyncBusy || ld32(0x003D0F2Cu) >= kGameAsyncBusy))
+        wake_word_waiters(true);
+    wake_word_waiters();
     // Threads start with kIdle as their return address, and the idle loop is the only other way to get
     // there with no thread current. A thread that is still current and running at kIdle has returned from
     // its entry function, which on the console is ExitThread.
@@ -780,6 +899,7 @@ void take_pending(Cpu &c) {
 
 void on_vblank_start() {
     ++g_pace_count.refreshes;
+    wake_word_waiters(true);  // a blocked polling loop re-checks once a refresh, so a real hang reaches its timeout
     static const bool trace_film = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
     if (g_pace.every > 1 || trace_film) [[unlikely]] {  // a film is playing while the video decoder is given work: no hold (pace.hpp, kFilmRefreshes)
         const std::uint64_t decoded = ipu::decode_commands();
@@ -880,6 +1000,10 @@ static std::string state_words(const Thread &t) {
     if (t.status == kReady) return "ready (waits for the processor)";
     if (t.status == kSuspend) return "suspended";
     if (t.wait == kWaitPace) return "ready (held back a moment by the picture pace)";
+    if (t.wait == kWaitWord) {
+        std::snprintf(b, sizeof b, "waits for 0x%08X to become 0 (a guest polling loop)", static_cast<std::uint32_t>(t.wait_id));
+        return b;
+    }
     std::string out;
     if (t.wait == kWaitSema) {
         const auto it = g_semas.find(t.wait_id);
@@ -947,7 +1071,7 @@ void trace_raise(bool dmac, unsigned cause) {
     const bool unmasked = dmac ? ((hw::dmac_stat_raw() >> (16 + cause)) & 1u) != 0 : ((hw::intc_mask_raw() >> cause) & 1u) != 0;
     const auto &list = dmac ? g_dmac_handlers : g_intc_handlers;
     int have = 0;
-    for (const Handler &h : list) have += h.cause == cause;
+    for (const Handler &h : list) have += h.cause == cause && !g_disabled_handlers.count(h.id);
     const char *why;
     bool say;
     if (!unmasked) {
@@ -1092,6 +1216,39 @@ std::string thread_report() {
     return out;
 }
 
+// The F9 snapshot's cpu.txt: every started EE thread and its registers, all in hex. Emulation thread only.
+std::string thread_hex_report() {
+    std::string out;
+    char b[512];
+    for (const auto &[id, t] : g_threads) {
+        if (t.status == kDormant) continue;
+        const bool live = id == g_current;
+        std::snprintf(b, sizeof b, "EE_THREAD id %d status %d priority %d wait %d wait_id %d entry %08X\n", id, t.status, t.priority,
+                      static_cast<int>(t.wait), t.wait_id, t.entry);
+        out += b;
+        const std::uint32_t pc = live ? g_cpu.pc : t.context.pc;
+        const std::uint32_t sa = live ? g_cpu.sa : t.context.sa;
+        std::snprintf(b, sizeof b, "  pc %08X sa %08X hi %016llX%016llX lo %016llX%016llX\n", pc, sa,
+                      static_cast<unsigned long long>((live ? g_cpu.hi : t.context.hi).d[1]), static_cast<unsigned long long>((live ? g_cpu.hi : t.context.hi).d[0]),
+                      static_cast<unsigned long long>((live ? g_cpu.lo : t.context.lo).d[1]), static_cast<unsigned long long>((live ? g_cpu.lo : t.context.lo).d[0]));
+        out += b;
+        out += "  r:";
+        for (int i = 0; i < 32; ++i) {
+            const Reg128 &r = live ? g_cpu.r[i] : t.context.r[i];
+            std::snprintf(b, sizeof b, " %08X%08X%08X%08X", r.w[3], r.w[2], r.w[1], r.w[0]);
+            out += b;
+        }
+        out += "\n  f:";
+        for (int i = 0; i < 32; ++i) {
+            std::snprintf(b, sizeof b, " %08X", live ? g_cpu.f[i] : t.context.f[i]);
+            out += b;
+        }
+        std::snprintf(b, sizeof b, "\n  fpu facc %08X fcr31 %08X\n", live ? g_cpu.facc : t.context.facc, live ? g_cpu.fcr31 : t.context.fcr31);
+        out += b;
+    }
+    return out;
+}
+
 void handle_syscall(Cpu &c, std::uint32_t pc) {
     std::uint32_t n = c.r[3].w[0];
     const bool interrupt_variant = (n & 0x80000000u) != 0;
@@ -1122,6 +1279,7 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
         std::fprintf(stderr, "[sys] f%llu %s(0x%02X) %08X %08X %08X %08X from 0x%08X ra 0x%08X thread %d\n",
                      static_cast<unsigned long long>(frame_count()), syscall_name(n), n, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), pc, c.r[31].w[0], g_current);
     switch (n) {
+    case 0x01: ret(c, 0); break;  // ResetEE: the hardware reset is not modelled; accepted as done
     case 0x02: hw::gs_set_crt(arg(c, 0), arg(c, 1), arg(c, 2)); ret(c, 0); break;
     case 0x04: halt("Exit"); break;
     case 0x06: case 0x07: {
@@ -1149,6 +1307,8 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
         }
         break;
     }
+    // Dispatch resumes, the SBUS interrupt handlers and the VTLB/VCommon/VInterrupt handler patches: not modelled.
+    case 0x05: case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F: ret(c, 0); break;
     case 0x10: add_handler(c, g_intc_handlers, false); break;
     case 0x11: remove_handler(c, g_intc_handlers, false); break;
     case 0x12: add_handler(c, g_dmac_handlers, true); break;
@@ -1348,7 +1508,7 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
         ret(c, id);
         break;
     }
-    case 0x41: {
+    case 0x41: case 0x49: {  // DeleteSema and its interrupt variant iDeleteSema (-0x49)
         auto it = g_semas.find(static_cast<int>(arg(c, 0)));
         if (it == g_semas.end()) { ret(c, -1); break; }
         for (int waiter : it->second.waiters)
@@ -1396,13 +1556,52 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
         if (arg(c, 0) == 2 || arg(c, 0) == 3) invalidate_window_instances();
         ret(c, 0);
         break;
-    // KSeg0 (0x60), EnableCache (0x61), DisableCache (0x62): cache and segment controls. The numbers are those of
-    // ps2sdk's syscallnr.h (AFL-2.0); EnableCache/DisableCache take CPU_DATA_CACHE (1) and CPU_INSTRUCTION_CACHE (2) in
-    // their argument (ps2sdk kernel.h). The recompiled code has no caches to switch, so they do nothing and return 0.
-    case 0x60: case 0x61: case 0x62: ret(c, 0); break;
-    // SetTLBEntry: ps2sdk's exit code writes all 48 entries back. The memory map is fixed here, so the entry is accepted and dropped.
-    case 0x56: ret(c, 0); break;
-    case 0x5B: case 0x6B: ret(c, 0); break;
+    // Enable/DisableDispatchThread (0x27/0x28), RFU059/RFU063 (0x3B/0x3F) and the timer/pgif hooks: no-ops here.
+    case 0x27: case 0x28: case 0x3B: case 0x3F: ret(c, 0); break;
+    // Copy(dest, src, size) (0x5A): like ps2sdk's kCopy, a forward byte copy through the guest memory map (mirrors included).
+    case 0x5A: {
+        const std::uint32_t dest = arg(c, 0), src = arg(c, 1);
+        const std::int32_t size = static_cast<std::int32_t>(arg(c, 2));
+        const std::uint32_t n = size > 0 ? std::min<std::uint32_t>(static_cast<std::uint32_t>(size), kRamSize) : 0u;
+        for (std::uint32_t i = 0; i < n; ++i) st8(dest + i, ld8(src + i));
+        ret(c, 0);
+        break;
+    }
+    case 0x5C: set_handler_enabled(c, g_intc_handlers, true); break;
+    case 0x5D: set_handler_enabled(c, g_intc_handlers, false); break;
+    case 0x5E: set_handler_enabled(c, g_dmac_handlers, true); break;
+    case 0x5F: set_handler_enabled(c, g_dmac_handlers, false); break;
+    // KSeg0 (0x60), EnableCache (0x61), DisableCache (0x62), CpuConfig (0x66/iCpuConfig 0x6A): the recompiled code has no caches
+    // or segment modes to switch, so they do nothing and return 0 (numbers from ps2sdk's syscallnr.h, AFL-2.0).
+    case 0x60: case 0x61: case 0x62: case 0x66: case 0x6A: ret(c, 0); break;
+    // TLB entries and the scratchpad mapping (ps2sdk's exit code writes all 48 entries back): the memory map is fixed here,
+    // so they are accepted and dropped. 0x82/0x83/0x85/0x86 are with the system calls below.
+    case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: ret(c, 0); break;
+    // GetEntryAddress(n) (0x5B): the handler SetSyscall parked in the system call table, 0 when none is there.
+    case 0x5B: {
+        const std::uint32_t which = arg(c, 0);
+        ret(c, which < 0x100u ? ld32(kSyscallTable + which * 4u) : 0);
+        break;
+    }
+    case 0x6B: ret(c, 0); break;  // sceSifStopDma
+    // SetCPUTimerHandler/SetCPUTimer (0x6C/0x6D), SetPgifHandler (0x72), _print (0x75), PSMode (0x7D): not modelled, no-op.
+    case 0x6C: case 0x6D: case 0x72: case 0x75: case 0x7D: ret(c, 0); break;
+    // SetOsdConfigParam2(void *config, int size, int offset) and GetOsdConfigParam2: copy bytes of the 128-byte block
+    // (ps2sdk ee/kernel/src/osdsrc/src/osd.c); offsets outside the block are ignored.
+    case 0x6E: case 0x6F: {
+        const std::uint32_t buffer = arg(c, 0);
+        const int size = static_cast<int>(arg(c, 1));
+        const int offset = static_cast<int>(arg(c, 2));
+        if (size > 0 && offset >= 0 && offset < static_cast<int>(sizeof g_osd_config2)) {
+            const int count = std::min(size, static_cast<int>(sizeof g_osd_config2) - offset);
+            for (int i = 0; i < count; ++i) {
+                if (n == 0x6E) g_osd_config2[offset + i] = ld8(buffer + static_cast<std::uint32_t>(i));
+                else st8(buffer + static_cast<std::uint32_t>(i), g_osd_config2[offset + i]);
+            }
+        }
+        ret(c, 0);
+        break;
+    }
     case 0x70: ret(c, static_cast<std::int64_t>(hw::gs_imr())); break;
     case 0x71: { const std::uint64_t old = hw::gs_imr(); hw::gs_set_imr(arg(c, 0)); ret(c, static_cast<std::int64_t>(old)); break; }
     case 0x73: g_vsync_flag = arg(c, 0); g_vsync_data = arg(c, 1); ret(c, 0); break;
@@ -1439,6 +1638,22 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     }
     case 0x7E: ret(c, 0); break;
     case 0x7F: ret(c, kRamSize); break;
+    case 0x82: ret(c, 0); break;  // InitTLB: the memory map is fixed, no TLB to rebuild
+    case 0x83: {
+        // FindAddress(start, end, target): first word in [start, end) equal to target or to its KSeg0/KSeg1 alias.
+        const std::uint32_t from = (arg(c, 0) + 3u) & ~3u, to = arg(c, 1) & ~3u, target = arg(c, 2);
+        const auto norm = [](std::uint32_t a) { return (a >= 0x80000000u && a < 0xC0000000u) ? (a & 0x1FFFFFFFu) : a; };
+        std::uint32_t found = 0;
+        if (from < to && to - from <= kRamSize)
+            for (std::uint32_t a = from; a < to; a += 4u) {
+                const std::uint32_t word = ld32(a);
+                if (word == target || norm(word) == norm(target)) { found = a; break; }
+            }
+        ret(c, found);
+        break;
+    }
+    case 0x85: ret(c, 0); break;  // SetMemoryMode: 32 MiB is the only mode modelled
+    case 0x86: ret(c, 1); break;  // GetMemoryMode: 1 = 32 MiB mode
     default:
         std::fprintf(stderr, "[sys] unhandled syscall 0x%02X from 0x%08X\n", n, pc);
         ret(c, 0);
@@ -1450,10 +1665,20 @@ namespace {
 
 const char *syscall_name(std::uint32_t n) {
     switch (n) {
+    case 0x01: return "ResetEE";
     case 0x02: return "GsSetCrt";
     case 0x04: return "Exit";
+    case 0x05: return "ResumeIntrDispatch";
     case 0x06: return "LoadExecPS2";
     case 0x07: return "ExecPS2";
+    case 0x08: return "ResumeT3IntrDispatch";
+    case 0x09: return "RFU009";
+    case 0x0A: return "AddSbusIntcHandler";
+    case 0x0B: return "RemoveSbusIntcHandler";
+    case 0x0C: return "Interrupt2Iop";
+    case 0x0D: return "SetVTLBRefillHandler";
+    case 0x0E: return "SetVCommonHandler";
+    case 0x0F: return "SetVInterruptHandler";
     case 0x10: return "AddIntcHandler";
     case 0x11: return "RemoveIntcHandler";
     case 0x12: return "AddDmacHandler";
@@ -1472,6 +1697,8 @@ const char *syscall_name(std::uint32_t n) {
     case 0x1F: return "iReleaseAlarm";
     case 0x20: return "CreateThread";
     case 0x21: return "DeleteThread";
+    case 0x27: return "DisableDispatchThread";
+    case 0x28: return "EnableDispatchThread";
     case 0x22: return "StartThread";
     case 0x23: return "ExitThread";
     case 0x24: return "ExitDeleteThread";
@@ -1495,9 +1722,11 @@ const char *syscall_name(std::uint32_t n) {
     case 0x38: return "iSuspendThread";
     case 0x39: return "ResumeThread";
     case 0x3A: return "iResumeThread";
+    case 0x3B: return "RFU059";
     case 0x3C: return "SetupThread";
     case 0x3D: return "SetupHeap";
     case 0x3E: return "EndOfHeap";
+    case 0x3F: return "RFU063";
     case 0x40: return "CreateSema";
     case 0x41: return "DeleteSema";
     case 0x42: return "SignalSema";
@@ -1507,30 +1736,54 @@ const char *syscall_name(std::uint32_t n) {
     case 0x46: return "iPollSema";
     case 0x47: return "ReferSemaStatus";
     case 0x48: return "iReferSemaStatus";
+    case 0x49: return "iDeleteSema";
     case 0x4A: return "SetOsdConfigParam";
     case 0x4B: return "GetOsdConfigParam";
+    case 0x54: return "xlaunch";
+    case 0x55: return "PutTLBEntry";
     case 0x56: return "SetTLBEntry";
+    case 0x57: return "GetTLBEntry";
+    case 0x58: return "ProbeTLBEntry";
+    case 0x59: return "ExpandScratchPad";
+    case 0x5A: return "Copy";
     case 0x5B: return "GetEntryAddress";
+    case 0x5C: return "EnableIntcHandler";
+    case 0x5D: return "DisableIntcHandler";
+    case 0x5E: return "EnableDmacHandler";
+    case 0x5F: return "DisableDmacHandler";
     case 0x60: return "KSeg0";
     case 0x61: return "EnableCache";
     case 0x62: return "DisableCache";
     case 0x63: return "GetCop0";
     case 0x64: return "FlushCache";
+    case 0x66: return "CpuConfig";
     case 0x67: return "iGetCop0";
-    case 0x6B: return "SifStopDma";
     case 0x68: return "iFlushCache";
+    case 0x6A: return "iCpuConfig";
+    case 0x6B: return "SifStopDma";
+    case 0x6C: return "SetCPUTimerHandler";
+    case 0x6D: return "SetCPUTimer";
+    case 0x6E: return "SetOsdConfigParam2";
+    case 0x6F: return "GetOsdConfigParam2";
     case 0x70: return "GsGetIMR";
     case 0x71: return "GsPutIMR";
+    case 0x72: return "SetPgifHandler";
     case 0x73: return "SetVSyncFlag";
     case 0x74: return "SetSyscall";
+    case 0x75: return "_print";
     case 0x76: return "SifDmaStat";
     case 0x77: return "SifSetDma";
     case 0x78: return "SifSetDChain";
     case 0x79: return "SifSetReg";
     case 0x7A: return "SifGetReg";
     case 0x7C: return "Deci2Call";
+    case 0x7D: return "PSMode";
     case 0x7E: return "MachineType";
     case 0x7F: return "GetMemorySize";
+    case 0x82: return "InitTLB";
+    case 0x83: return "FindAddress";
+    case 0x85: return "SetMemoryMode";
+    case 0x86: return "GetMemoryMode";
     default: return "?";
     }
 }
@@ -1595,7 +1848,32 @@ std::function<void()> alarm_action(int id) {
 void state(ps2::state::Stream &s) {
     s.tag("eekern");
     if (s.saving() && (g_in_handler || !g_guest_calls.empty())) throw std::runtime_error("the EE is inside an interrupt handler");
-    s.map(g_threads);
+    // A thread asleep in wait_guest_word (THDJ's polling-loop sleep) is only a runtime optimization, and the
+    // bookkeeping it uses (g_word_address, g_word_blocks) is not part of a state. Save it as runnable, and take
+    // an older state's kWaitWord the same way: then a state loads in a build without the wait patch, and it never
+    // depends on those globals. The PC kept is the resume PC, so the thread re-checks the word and blocks again.
+    s.map(g_threads, [&s](Thread &t) {
+        if (s.saving()) {
+            Thread copy = t;
+            if (copy.wait == kWaitWord) {
+                copy.wait = kWaitNone;
+                copy.wait_id = 0;
+                copy.status = copy.status == kWaitSuspend ? kSuspend : kReady;
+            }
+            s.pod(copy);
+            return;
+        }
+        s.pod(t);
+        if (t.wait == kWaitWord) {
+            t.wait = kWaitNone;
+            t.wait_id = 0;
+            t.status = t.status == kWaitSuspend ? kSuspend : kReady;
+        }
+    });
+    if (s.loading()) {
+        g_word_address = 0;
+        std::memset(g_word_blocks, 0, sizeof g_word_blocks);
+    }
     s.map(g_semas, [&s](Semaphore &v) {
         s.pod(v.count);
         s.pod(v.max);
@@ -1631,6 +1909,13 @@ void state(ps2::state::Stream &s) {
     if (s.loading()) {
         g_pace_held = 0;
         for (const auto &[id, t] : g_threads) g_pace_held += t.wait == kWaitPace;
+    }
+    if (s.version() >= 12) {
+        s.set(g_disabled_handlers);
+        s.bytes(g_osd_config2, sizeof g_osd_config2);
+    } else if (s.loading()) {  // states before 12 had neither disabled handlers nor OSD config 2
+        g_disabled_handlers.clear();
+        std::memset(g_osd_config2, 0, sizeof g_osd_config2);
     }
 }
 

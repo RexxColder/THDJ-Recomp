@@ -204,7 +204,11 @@ Serialized serialize(state::Writer &w, std::string &why) {
         machine_state(w);
     } catch (const std::exception &e) {
         why = e.what();
-        return why.find("interrupt handler") != std::string::npos ? Serialized::busy : Serialized::failed;
+        // All three are places the machine can be at a frame boundary on its way somewhere else: try again at the
+        // next one instead of telling the player the save failed.
+        const bool transient = why.find("interrupt handler") != std::string::npos || why.find("inside a guest call") != std::string::npos ||
+                               why.find("module is still starting") != std::string::npos;
+        return transient ? Serialized::busy : Serialized::failed;
     }
     g_size_hint = w.out.size() + (1u << 20);
     return Serialized::done;
@@ -582,12 +586,52 @@ std::string card_note(const fs::path &state_file) {
     if (!read_whole(copy, saved) || !memory_card_image(current, true)) return {};
     if (saved == current) return {};
     std::fprintf(stderr, "[state] note: the memory card is not the one that was in use when %s was saved.\n", os::utf8(state_file.filename()).c_str());
-    std::fprintf(stderr, "[state]       The card was not changed, so saves made since then stay on it. To go back to the card of that\n");
-    std::fprintf(stderr, "[state]       moment, close the game and copy %s over %s.\n", os::utf8(copy).c_str(), g_options.memcard_path.c_str());
+    std::fprintf(stderr, "[state]       The card was not changed, so saves made since then stay on it.\n");
+    // Only suggest putting the copy back when it is a formatted card. A quick save made while the game saw a blank
+    // card has an all-0xFF copy: copying that over a card with saves would erase them.
+    static const char kCardMagic[] = "Sony PS2 Memory Card Format ";
+    const bool formatted = saved.size() >= sizeof kCardMagic - 1 && std::memcmp(saved.data(), kCardMagic, sizeof kCardMagic - 1) == 0;
+    const bool usable = formatted && iop::sio2::card_problem(saved.data(), saved.size()).empty();
+    if (usable)
+        std::fprintf(stderr, "[state]       To go back to the card of that moment, close the game and copy %s over %s.\n", os::utf8(copy).c_str(),
+                     g_options.memcard_path.c_str());
+    else
+        std::fprintf(stderr, "[state]       The copy %s is blank, unformatted or damaged: do not copy it over the card, it would erase its saves.\n", os::utf8(copy).c_str());
     return "memory card left as it is";
 }
 
+// A quick save copies the machine, not the card; a quick load puts the machine back, not the card. If the game is
+// writing the card (the 50-frame writer has not run yet), a save would keep half a save in <state>.ps2 and a load
+// would put the card driver back in the middle of one. Wait for the writer, up to about ten seconds, then refuse
+// rather than risk mixing two saves. The request is put back so service() tries again at the next frame boundary.
+enum class CardWait { ready, waiting, busy };
+
+constexpr int kCardWaitTries = 600;  // about ten seconds at 60 Hz; a save that takes longer is not going to finish here
+int g_card_wait = 0;
+
+CardWait wait_for_card(unsigned bit) {
+    if (!memory_card_busy()) {
+        g_card_wait = 0;
+        return CardWait::ready;
+    }
+    if (++g_card_wait >= kCardWaitTries) {
+        g_card_wait = 0;
+        return CardWait::busy;
+    }
+    if (g_card_wait == 1) notice(0, "Waiting for the game to finish writing the memory card...");
+    g_requests.fetch_or(bit);
+    g_asked_at.store(now_ms());  // this is work, not a hang: the watchdog's four seconds start again
+    return CardWait::waiting;
+}
+
 void save() {
+    switch (wait_for_card(kSave)) {
+    case CardWait::waiting: return;
+    case CardWait::busy:
+        notice(4, "The game is still writing the memory card; the quick save was not made. Try again in a moment.");
+        return;
+    case CardWait::ready: break;
+    }
     const fs::path dir = states_dir();
     std::error_code error;
     fs::create_directories(dir, error);
@@ -628,13 +672,23 @@ void save() {
 
 // The window thread plays the audio queue, which still holds the sound from before the load; it clears it when it sees the notice.
 void load() {
+    switch (wait_for_card(kLoad)) {
+    case CardWait::waiting: return;
+    case CardWait::busy:
+        notice(4, "The game is still writing the memory card; the quick load was not made. Try again in a moment.");
+        return;
+    case CardWait::ready: break;
+    }
     worker().drain(10000);  // a save made a moment ago must be in the folder
-    const std::vector<fs::path> all = quick_states();
-    if (all.empty()) {
-        notice(4, "No quick save yet. Press F5 to make one.");
+    // A quick save copies the machine, not the card: a state made while the game saw another card (the old all-0xFF
+    // sidecars) would bring back that card's driver state, not the one in use. Load only a state whose card copy is the
+    // card in use; an old state is still loadable with --load-state, which warns.
+    const std::string newest = quick_newest_state();
+    if (newest.empty()) {
+        notice(4, "No quick save made with this card. Press F5 to make one, or start from power-on.");
         return;
     }
-    const fs::path file = all.back();
+    const fs::path file = newest;
     std::vector<std::uint8_t> data;
     if (!read_whole(file, data) || !looks_like_state(data)) {
         notice(4, "The newest quick save cannot be used: " + os::utf8(file.filename()));
@@ -647,12 +701,18 @@ void load() {
     try {
         state::Reader r(data.data(), data.size());
         machine_state(r);
+        // As ps2::load_state: the memory in the state may come from a build with other patches, and the program
+        // it was saved in decides which translation serves. Without these, F8 differed from --load-state.
+        program_after_load();
+        apply_patches(false);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "[state] quick load failed: %s\n", e.what());
         try {
             if (before.out.empty()) throw std::runtime_error("nothing to go back to");
             state::Reader back(before.out.data(), before.out.size());
             machine_state(back);
+            program_after_load();
+            apply_patches(false);
             notice(4, "Could not load the quick save; the game goes on where it was");
         } catch (const std::exception &) {
             halt("a quick load failed and could not be undone");
@@ -859,6 +919,156 @@ std::string report_info(bool emergency, const fs::path &dir, bool has_state, boo
     return t;
 }
 
+// ---- PS2_SNAPSHOT=1: raw memory, registers and the last complete frame of draws in an F9 report ----
+//
+// Everything here is captured on the emulation thread at the same frame boundary report.state is serialized at, so the blobs agree
+// with the state (VU1 is brought to a fence first, then the drawing thread is emptied, so its memories stand still). The files are
+// written by the usual report worker. With PS2_SNAPSHOT unset, take_snapshot does nothing and F9 is exactly what it was.
+
+struct Snapshot {
+    bool on = false;
+    std::uint64_t frame = 0, draws_frame = 0, draws_primitives = 0;
+    bool draws_truncated = false;
+    std::string cpu, gs_regs, draws, manifest;
+    std::vector<std::uint8_t> ram_ee, ram_spr, ram_iop, vu0_code, vu0_data, vu1_code, vu1_data, vram;
+};
+
+std::string hex128(const Reg128 &r) {
+    char text[40];
+    std::snprintf(text, sizeof text, "%016llX%016llX", static_cast<unsigned long long>(r.d[1]), static_cast<unsigned long long>(r.d[0]));
+    return text;
+}
+
+void dump_vu(std::string &out, const char *name, const Vu0Regs &v) {
+    char line[96];
+    out += std::string("[") + name + "]\n";
+    for (int i = 0; i < 32; ++i) {
+        std::snprintf(line, sizeof line, "vf%02d %s\n", i, hex128(v.vf[i]).c_str());
+        out += line;
+    }
+    std::snprintf(line, sizeof line, "acc %s\n", hex128(v.acc).c_str());
+    out += line;
+    out += "vi:";
+    for (int i = 0; i < 16; ++i) {
+        std::snprintf(line, sizeof line, " %04X", v.vi[i]);
+        out += line;
+    }
+    std::snprintf(line, sizeof line, "\nq %08X p %08X i %08X r %08X mac %08X status %08X clip %08X cmsar0 %08X tpc %08X\n", v.q, v.p, v.i, v.r,
+                  v.mac, v.status, v.clip, v.cmsar0, v.tpc);
+    out += line;
+}
+
+std::string snapshot_cpu_text() {
+    std::string out;
+    char line[256];
+    std::snprintf(line, sizeof line, "ps2-snapshot cpu 1\nframe %llu\nwritten %s\n", static_cast<unsigned long long>(g_frames), stamp().c_str());
+    out += line;
+    out += "[ee current]\n";
+    std::snprintf(line, sizeof line, "pc %08X sa %08X hi %s lo %s\n", g_cpu.pc, g_cpu.sa, hex128(g_cpu.hi).c_str(), hex128(g_cpu.lo).c_str());
+    out += line;
+    for (int i = 0; i < 32; ++i) {
+        std::snprintf(line, sizeof line, "r%02d %s\n", i, hex128(g_cpu.r[i]).c_str());
+        out += line;
+    }
+    out += "cop0:";
+    for (int i = 0; i < 32; ++i) {
+        std::snprintf(line, sizeof line, " %08X", g_cpu.cop0[i]);
+        out += line;
+    }
+    std::snprintf(line, sizeof line, "\npcr0 %08X pcr1 %08X\nfpu:", g_cpu.pcr[0], g_cpu.pcr[1]);
+    out += line;
+    for (int i = 0; i < 32; ++i) {
+        std::snprintf(line, sizeof line, " %08X", g_cpu.f[i]);
+        out += line;
+    }
+    std::snprintf(line, sizeof line, "\nfacc %08X fcr31 %08X\n", g_cpu.facc, g_cpu.fcr31);
+    out += line;
+    dump_vu(out, "vu0", g_cpu.vu0);
+    dump_vu(out, "vu1", vu::regs(1));
+    out += "[iop current]\n";
+    std::snprintf(line, sizeof line, "pc %08X npc %08X status %08X cause %08X epc %08X hi %08X lo %08X\n", iop::g_cpu.pc, iop::g_cpu.npc,
+                  iop::g_cpu.status, iop::g_cpu.cause, iop::g_cpu.epc, iop::g_cpu.hi, iop::g_cpu.lo);
+    out += line;
+    out += "r:";
+    for (int i = 0; i < 32; ++i) {
+        std::snprintf(line, sizeof line, " %08X", iop::g_cpu.r[i]);
+        out += line;
+    }
+    out += "\n[ee threads]\n" + kernel::thread_hex_report();
+    out += "[iop threads]\n" + iop::thread_hex_report();
+    return out;
+}
+
+std::string snapshot_manifest(const Snapshot &s) {
+    std::string t;
+    char line[320];
+    const auto add = [&t](const std::string &name, std::size_t bytes) {
+        char b[96];
+        std::snprintf(b, sizeof b, "    %-16s %zu\n", name.c_str(), bytes);
+        t += b;
+    };
+    std::snprintf(line, sizeof line, "ps2-snapshot 1\nframe %llu\ntimestamp %s\n", static_cast<unsigned long long>(s.frame), stamp().c_str());
+    t += line;
+    std::snprintf(line, sizeof line, "draws frame %llu (last complete frame; primitives %llu%s)\n", static_cast<unsigned long long>(s.draws_frame),
+                  static_cast<unsigned long long>(s.draws_primitives), s.draws_truncated ? ", TRUNCATED at 64 MB" : "");
+    t += line;
+    t += "program " + g_options.program_path + "\n";
+    t += "command line " + g_options.command_line + "\n";
+    t += "env:\n";
+    for (const char *name : {"PS2_SNAPSHOT", "PS2_TRACE_DRAWS", "PS2_ONE_THREAD", "PS2_GS_RING_MB", "PS2_PRESENT_MODE", "PS2_FRAME_LATENCY"}) {
+        const std::string value = os::env(name);
+        if (!value.empty()) t += std::string("    ") + name + "=" + value + "\n";
+    }
+    t += "files:\n";
+    add("ram_ee.bin", s.ram_ee.size());
+    add("ram_spr.bin", s.ram_spr.size());
+    add("ram_iop.bin", s.ram_iop.size());
+    add("vu0_code.bin", s.vu0_code.size());
+    add("vu0_data.bin", s.vu0_data.size());
+    add("vu1_code.bin", s.vu1_code.size());
+    add("vu1_data.bin", s.vu1_data.size());
+    add("gs_vram.bin", s.vram.size());
+    add("cpu.txt", s.cpu.size());
+    add("gs_regs.txt", s.gs_regs.size());
+    add("draws.txt", s.draws.size());
+    t += "notes:\n";
+    t += "    the last complete frame's draws are one line per primitive, so every triangle of a strip is listed\n";
+    t += "    textures.txt/textures/ and gif_packets.bin are not written by this version (second pass)\n";
+    t += "    VU1 code/data and the IOP memory are the main memories; the CD/DVD and SPU2 RAM are not part of this snapshot\n";
+    return os::hide_home(std::move(t));
+}
+
+void take_snapshot(Snapshot &s) {
+    if (!gs::snapshot::enabled()) return;
+    s.on = true;
+    s.frame = g_frames;
+    // The vector thread first (VU1 memories), then the drawing thread (GS memory and registers) settle.
+    sync_vu_thread();
+    gs::flush_and_wait();
+    gs::snapshot::Draws draws;
+    gs::snapshot::take(draws);
+    s.draws = std::move(draws.text);
+    s.draws_frame = draws.frame;
+    s.draws_primitives = draws.primitives;
+    s.draws_truncated = draws.truncated;
+    s.gs_regs = gs::snapshot::registers();
+    s.vram.assign(gs::memory(), gs::memory() + gs::kMemorySize);
+    s.ram_ee.assign(PS2_RAM, PS2_RAM + kRamSize);
+    s.ram_spr.assign(PS2_SPR, PS2_SPR + kScratchpadSize);
+    s.ram_iop.assign(iop::g_ram, iop::g_ram + iop::kRamSize);
+    s.vu0_code.assign(g_vu0_code, g_vu0_code + sizeof g_vu0_code);
+    s.vu0_data.assign(g_vu0_mem, g_vu0_mem + sizeof g_vu0_mem);
+    s.vu1_code.assign(g_vu1_code, g_vu1_code + sizeof g_vu1_code);
+    s.vu1_data.assign(g_vu1_mem, g_vu1_mem + sizeof g_vu1_mem);
+    s.cpu = os::hide_home(snapshot_cpu_text());
+    s.manifest = snapshot_manifest(s);
+    std::fprintf(stderr, "[keys] snapshot: frame %llu, draws of frame %llu (%llu primitives), %.1f MB of memory\n",
+                 static_cast<unsigned long long>(s.frame), static_cast<unsigned long long>(s.draws_frame),
+                 static_cast<unsigned long long>(s.draws_primitives),
+                 static_cast<double>(s.ram_ee.size() + s.ram_spr.size() + s.ram_iop.size() + s.vu0_code.size() + s.vu0_data.size() + s.vu1_code.size() +
+                                     s.vu1_data.size() + s.vram.size()) / 1048576.0);
+}
+
 void report(bool emergency) {
     std::vector<std::uint8_t> state;
     bool has_state = false;
@@ -875,6 +1085,8 @@ void report(bool emergency) {
             std::fprintf(stderr, "[keys] the report has no save state: %s\n", why.c_str());
         }
     }
+    Snapshot snap;
+    if (!emergency) take_snapshot(snap);
     const fs::path dir = reports_dir() / (stamp() + "_" + frame_text() + (emergency ? "_noanswer" : ""));
     std::error_code error;
     fs::create_directories(dir, error);
@@ -906,10 +1118,32 @@ void report(bool emergency) {
     const std::string log = os::hide_home(g_options.recent_log ? g_options.recent_log(kReportLines) : std::string("(the log was not captured in this run)\n"));
     const std::string info = os::hide_home(report_info(emergency, dir, has_state, has_card, has_picture, state.size()));
     if (!inputs.empty()) inputs = os::hide_home(std::move(inputs));  // only the report's copy: the recording itself keeps the real paths
-    worker().post([dir, state = std::move(state), card = std::move(card), pixels = std::move(pixels), w, h, log, info, has_state, has_card, has_picture, inputs = std::move(inputs), inputs_state, inputs_card]() {
+    worker().post([dir, state = std::move(state), card = std::move(card), pixels = std::move(pixels), w, h, log, info, has_state, has_card, has_picture, inputs = std::move(inputs), inputs_state, inputs_card, snap = std::move(snap)]() {
         std::string why;
         bool ok = write_whole(dir / "info.txt", info.data(), info.size(), why);
         ok = write_whole(dir / "log.txt", log.data(), log.size(), why) && ok;
+        if (snap.on) {
+            const fs::path sdir = dir / "snapshot";
+            std::error_code snap_error;
+            fs::create_directories(sdir, snap_error);
+            if (snap_error) {
+                ok = false;
+                why = "no folder " + os::utf8(sdir) + ": " + snap_error.message();
+            } else {
+                ok = write_whole(sdir / "ram_ee.bin", snap.ram_ee.data(), snap.ram_ee.size(), why) && ok;
+                ok = write_whole(sdir / "ram_spr.bin", snap.ram_spr.data(), snap.ram_spr.size(), why) && ok;
+                ok = write_whole(sdir / "ram_iop.bin", snap.ram_iop.data(), snap.ram_iop.size(), why) && ok;
+                ok = write_whole(sdir / "vu0_code.bin", snap.vu0_code.data(), snap.vu0_code.size(), why) && ok;
+                ok = write_whole(sdir / "vu0_data.bin", snap.vu0_data.data(), snap.vu0_data.size(), why) && ok;
+                ok = write_whole(sdir / "vu1_code.bin", snap.vu1_code.data(), snap.vu1_code.size(), why) && ok;
+                ok = write_whole(sdir / "vu1_data.bin", snap.vu1_data.data(), snap.vu1_data.size(), why) && ok;
+                ok = write_whole(sdir / "gs_vram.bin", snap.vram.data(), snap.vram.size(), why) && ok;
+                ok = write_whole(sdir / "cpu.txt", snap.cpu.data(), snap.cpu.size(), why) && ok;
+                ok = write_whole(sdir / "gs_regs.txt", snap.gs_regs.data(), snap.gs_regs.size(), why) && ok;
+                ok = write_whole(sdir / "draws.txt", snap.draws.data(), snap.draws.size(), why) && ok;
+                ok = write_whole(sdir / "manifest.txt", snap.manifest.data(), snap.manifest.size(), why) && ok;  // last: says what is there
+            }
+        }
         if (has_picture) {
             const std::vector<std::uint8_t> png = make_png(pixels.data(), w, h);
             ok = write_whole(dir / "picture.png", png.data(), png.size(), why) && ok;
@@ -1123,7 +1357,18 @@ void quick_watchdog() {
 
 std::string quick_newest_state() {
     const std::vector<std::filesystem::path> all = quick::quick_states();
-    return all.empty() ? std::string() : os::utf8(all.back());
+    if (all.empty()) return {};
+    // A state holds the machine, not the card. Prefer the newest one whose card copy is the card in use, so
+    // --load-state newest does not resume a run that was made with another card (its save list would be stale).
+    // A state from before the card copy existed cannot be told apart: it is used as before.
+    std::vector<std::uint8_t> card;
+    if (g_options.memcard_path.empty() || !memory_card_image(card, true)) return os::utf8(all.back());
+    for (auto it = all.rbegin(); it != all.rend(); ++it) {
+        std::vector<std::uint8_t> copy;
+        if (!quick::read_whole(quick::with_suffix(*it, ".ps2"), copy) || copy == card) return os::utf8(*it);
+    }
+    std::fprintf(stderr, "[state] the newest quick saves were made with another memory card; starting from the beginning\n");
+    return {};
 }
 
 std::string quick_folder(const char *kind) { return os::utf8(quick::base_dir() / kind); }

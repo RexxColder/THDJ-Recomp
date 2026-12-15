@@ -446,6 +446,10 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
         }
         std::uint8_t *q = mem + (addr % wrap) * 16;
         const std::uint32_t mrow = std::min<std::uint32_t>(cycle, 3u);
+        // V4-5 (the packed 16-bit colour unpack) does not use STMOD: it always writes the unpacked colour as mode 0 (the mask still
+        // applies). Both PCSX2's unpack table and BT3-Recomp's interpreter do the same; adding the row or updating it here wrote
+        // wrong colours once a game left STMOD set.
+        const std::uint32_t mode = (vn == 3 && vl == 3) ? 0u : u.mode;
         for (std::uint32_t j = 0; j < 4; ++j) {
             std::uint32_t m = masked ? (u.mask >> ((mrow * 4 + j) * 2)) & 3u : 0u;
             if (fill && m == 0) m = 1;
@@ -453,9 +457,9 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
             if (m == 3) continue;
             if (m == 1) out = u.row[j];
             else if (m == 2) out = u.col[mrow];
-            else if (u.mode == 1) out = value[j] + u.row[j];
-            else if (u.mode == 2) { out = value[j] + u.row[j]; u.row[j] = out; }
-            else if (u.mode == 3) { out = value[j]; u.row[j] = out; }
+            else if (mode == 1) out = value[j] + u.row[j];
+            else if (mode == 2) { out = value[j] + u.row[j]; u.row[j] = out; }
+            else if (mode == 3) { out = value[j]; u.row[j] = out; }
             else out = value[j];
             std::memcpy(q + j * 4, &out, 4);
         }
@@ -529,7 +533,10 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
     case 0x07: u.mark = imm; u.stat |= kStatMrk; break;
     case 0x10: case 0x11: case 0x13: break;
     case 0x14: case 0x15: run_vu(unit, imm * 8u, c); break;
-    case 0x17: run_vu(unit, c.dry ? 0u : vu::tpc(unit), c); break;
+    case 0x17:
+        if (unit == 1 && vu::seam_skip_active()) break;  // MSCNT that continues a batch the seam skipped
+        run_vu(unit, c.dry ? 0u : vu::tpc(unit), c);
+        break;
     case 0x20: u.mask = data[0]; break;
     case 0x30: std::memcpy(u.row, data, 16); break;
     case 0x31: std::memcpy(u.col, data, 16); break;
@@ -611,6 +618,50 @@ std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::ui
     return pos;
 }
 
+// Walk a VIF1 packet whose VU1 work is being replaced by a native draw. State commands are applied; UNPACK data, MPG code,
+// DIRECT data and program starts are skipped. Each program start still does the TOP/DBF toggle run_vu would do, so the next
+// group's UNPACKs land where the guest expects. Nothing is written to VU1 memory and no XGKICK happens.
+void skip_packet_impl(const std::uint8_t *bytes, std::uint32_t qwc) {
+    flush_vu(1);  // a program deferred from before the group is not part of it
+    Unit &u = state(1);
+    const std::uint32_t *words = reinterpret_cast<const std::uint32_t *>(bytes);
+    const std::size_t total = static_cast<std::size_t>(qwc) * 4;
+    std::size_t pos = 0;
+    unsigned programs = 0;
+    while (pos < total) {
+        const std::uint32_t cmd = words[pos];
+        const std::uint32_t op = (cmd >> 24) & 0x7Fu, imm = cmd & 0xFFFFu;
+        const std::size_t need = data_words(cmd, u);
+        if (pos + 1 + need > total) break;
+        switch (op) {
+        case 0x01: u.cycle = imm; break;
+        case 0x02: u.ofst = imm & 0x3FFu; u.dbf = false; u.tops = u.base; break;
+        case 0x03: u.base = imm & 0x3FFu; break;
+        case 0x04: u.itops = imm & 0x3FFu; break;
+        case 0x05: u.mode = imm & 3u; break;
+        case 0x20: u.mask = words[pos + 1]; break;
+        case 0x30: std::memcpy(u.row, words + pos + 1, 16); break;
+        case 0x31: std::memcpy(u.col, words + pos + 1, 16); break;
+        case 0x14: case 0x15:  // MSCAL/MSCALF without running the program
+            u.top = u.tops;
+            u.itop = u.itops;
+            u.dbf = !u.dbf;
+            u.tops = u.base + (u.dbf ? u.ofst : 0u);
+            ++programs;
+            break;
+        case 0x17: break;  // MSCNT continues the program that was skipped; nothing to do
+        default: break;    // NOP/FLUSH/UNPACK/MPG/DIRECT: data skipped
+        }
+        pos += 1 + need;
+    }
+    u.code = 0;
+    u.num = 0;
+    static std::uint64_t skipped = 0;
+    if (++skipped == 1 || skipped % 100 == 0)
+        std::fprintf(stderr, "[seam] group skip: %llu packets, this one %u qwords, %u program starts replayed as state\n",
+                     static_cast<unsigned long long>(skipped), qwc, programs);
+}
+
 void process(int unit) {
     Unit &u = state(unit);
     const std::size_t pos = run(unit, u.pending.data(), u.pending.size(), g_hist[hist_index(unit)].received - u.pending.size());
@@ -667,6 +718,26 @@ void reset_vu_side() {
 }
 
 std::uint32_t itop(int unit) { return g_units[unit].itop; }
+
+SeamState seam_state(int unit) {
+    const Unit &u = state(unit);
+    SeamState s;
+    s.cycle = u.cycle;
+    s.mode = u.mode;
+    s.mask = u.mask;
+    std::memcpy(s.row, u.row, sizeof s.row);
+    std::memcpy(s.col, u.col, sizeof s.col);
+    s.base = u.base;
+    s.ofst = u.ofst;
+    s.tops = u.tops;
+    s.itops = u.itops;
+    s.itop = u.itop;
+    s.top = u.top;
+    s.code = u.code;
+    s.pending_words = static_cast<std::uint32_t>(u.pending.size());
+    s.dbf = u.dbf;
+    return s;
+}
 
 void stats() {
     for (int u = 0; u < 2; ++u) {
@@ -803,6 +874,9 @@ void write(int unit, std::uint32_t reg, std::uint32_t value) {
             fresh.ofst = u.ofst;
             fresh.tops = u.base;  // the double-buffer flag is clear again, so the next buffer is at BASE
             u = fresh;
+            // A VIF1 reset also clears the PATH3 mask it set (VIF1_STAT/VIF1 MSKPATH3 state -> GIF_STAT.M3P; PCSX2's vif1FBRST does
+            // mskpath3 = false, gifRegs.stat.M3P = 0). The PATH3 packets it held back then go on as if the mask had been dropped.
+            if (unit == 1) gif::set_path3_masked(false);
         }
         if (value & 8u) {
             u.stat &= ~0x3F00u;
@@ -827,6 +901,8 @@ void flush(int unit) { flush_vu(unit); }
 }
 
 namespace ps2::vif {
+
+void skip_packet(const std::uint8_t *data, std::uint32_t qwc) { skip_packet_impl(data, qwc); }
 
 void state(ps2::state::Stream &s) {
     if (!s.loading()) flush_vu(1);

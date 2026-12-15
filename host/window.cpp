@@ -45,6 +45,7 @@
 #include <thread>
 #include <vector>
 
+#include "frontend.hpp"
 #include "keymap.hpp"
 #include "quickmenu.hpp"
 #include "ps2/crash.hpp"
@@ -92,6 +93,9 @@ ps2sound::SoundPipe *g_pipe = nullptr;  // the game's sound: pushed by the emula
 SDL_GameController *g_pads[2] = {};
 // PS2_PAD_LOG=1 prints every change of what the two controller ports send to the game, and every rumble request
 bool g_pad_log = false;
+// The window lost the focus: the game gets neutral until every button (keyboard, mouse and pad) is let go, so an Alt+Tab with
+// a button held cannot leave it stuck. The window thread sets and reads these; poll_port() is on the window thread.
+bool g_pad_release[2] = {};
 std::uint32_t g_tex_w = 0, g_tex_h = 0;
 std::uint64_t g_last = 0;
 std::vector<std::uint32_t> g_pixels;
@@ -245,11 +249,32 @@ bool attach_gpu() {
     return attached;
 }
 
+// PS2_PAD_DEADZONE=<percent>: a radial deadzone for the pad sticks, 0 to 50, default 0 (the old square response, no deadzone).
+// Any value above 0 also uses the radial response, so a diagonal push is not 1.41 times a straight one. 8 is a good start for a
+// worn pad; 0.5 gives the radial response with almost no deadzone.
+double pad_deadzone() {
+    static const double value = [] {
+        const std::string text = ps2::os::env("PS2_PAD_DEADZONE");
+        if (text.empty()) return 0.0;
+        char *end = nullptr;
+        const double percent = std::strtod(text.c_str(), &end);
+        if (!end || *end || !(percent >= 0.0 && percent <= 50.0)) {
+            std::fprintf(stderr, "[pad] PS2_PAD_DEADZONE=%s is not 0 to 50 (percent), ignored\n", text.c_str());
+            return 0.0;
+        }
+        std::fprintf(stderr, "[pad] stick deadzone %.1f%%%s\n", percent, percent > 0.0 ? " (radial response)" : "");
+        return percent / 100.0;
+    }();
+    return value;
+}
+
 // A controller's stick, stretched from the pad's round gate to the console's square one (host/stick_map.hpp). An axis the keyboard
-// or the mouse already pushed (not 0x80) is left alone; the keyboard's own diagonal is shorter on purpose (push_stick).
+// or the mouse already pushed (not 0x80) is left alone; the keyboard's own diagonal is shorter on purpose (push_stick). With
+// PS2_PAD_DEADZONE above 0 the deadzone is applied here, before the shape, and the shape becomes radial (no 1.41x diagonal).
 void stick(SDL_GameController *pad, SDL_GameControllerAxis ax, SDL_GameControllerAxis ay, std::uint8_t &x, std::uint8_t &y) {
+    const double deadzone = pad_deadzone();
     std::uint8_t px, py;
-    stick_map::to_bytes(SDL_GameControllerGetAxis(pad, ax), SDL_GameControllerGetAxis(pad, ay), px, py);
+    stick_map::to_bytes(SDL_GameControllerGetAxis(pad, ax), SDL_GameControllerGetAxis(pad, ay), deadzone, deadzone <= 0.0, px, py);
     if (x == 0x80) x = px;
     if (y == 0x80) y = py;
 }
@@ -768,6 +793,18 @@ void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, s
 
 void poll_port(int port) {
     static bool plugged[2] = {};
+    // A focus event can be missed (or the window can start in the background): the window flags are the source of truth. While
+    // the window is not the one in front, both ports are held neutral and no pending press is left for the next latch.
+    // PS2_PAD_SCRIPT is a background test and asks for the opposite (it sets SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS): it keeps
+    // the input even when the window is not in front.
+    const bool scripted = !g_script.empty();
+    if (scripted) g_pad_release[0] = g_pad_release[1] = false;
+    const bool focused = scripted || !g_window || (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
+    if (!focused) {
+        g_pad_release[0] = g_pad_release[1] = true;
+        ps2::clear_pad_presses(0);
+        ps2::clear_pad_presses(1);
+    }
     SDL_GameController *pad = g_pads[port];
     if (port > 0 && plugged[port] != (pad != nullptr)) {
         plugged[port] = pad != nullptr;
@@ -810,12 +847,24 @@ void poll_port(int port) {
         stick(pad, SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, lx, ly);
         stick(pad, SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, rx, ry);
     }
+    if (g_pad_release[port]) {
+        // The window lost the focus (or was not in front): every button, pressure and stick goes to neutral until nothing is held.
+        // A key/button let go in the background therefore cannot stay pressed in the game; the first press after coming back works
+        // again once the port has seen a released state.
+        if (!pressed) g_pad_release[port] = false;
+        pressed = 0;
+        lx = ly = rx = ry = 0x80;
+        l2 = r2 = 0xFF;
+        ps2::clear_pad_presses(port);
+    }
     if (g_menu.is_open()) g_block_input[port] = true;
     if (g_block_input[port]) {
         if (!pressed) g_block_input[port] = false;  // all let go: from the next pass on the game gets this port again
         pressed = 0;
         lx = ly = rx = ry = 0x80;
         l2 = r2 = 0xFF;
+        // The one-frame queue must not give the game a button that was pressed just before the menu opened: this port is blocked.
+        ps2::clear_pad_presses(port);
     } else {
         rumble(port);  // while the game waits its rumble is not sent again, so it stops after 200 ms
     }
@@ -1149,8 +1198,12 @@ bool is_help_key(SDL_Scancode k) {
 }
 
 bool is_menu_key(SDL_Scancode k) {
+    static const bool no_f1 = [] {
+        const char *v = std::getenv("PS2_NO_F1");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
     const std::vector<int> &keys = g_keys.inputs[keymap::Menu];
-    return k == SDL_SCANCODE_F1 || std::find(keys.begin(), keys.end(), static_cast<int>(k)) != keys.end();
+    return (!no_f1 && k == SDL_SCANCODE_F1) || std::find(keys.begin(), keys.end(), static_cast<int>(k)) != keys.end();
 }
 
 // the pointer in window pixels (events can be in the SDL renderer's logical units; the mouse state is not)
@@ -1353,6 +1406,14 @@ void poll() {
             if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
                 g_focus_gained_ticks = SDL_GetTicks();
                 reload_keys_if_changed();
+                SDL_GameControllerUpdate();  // read the axes/buttons as they are now, not as they were when the focus was lost
+            } else if (g_script.empty()) {
+                // Alt+Tab (or another window taking the focus): free every button and pressure now, and keep the ports neutral
+                // until nothing is held, so a key or pad button let go in the background cannot stay stuck in the game.
+                g_pad_release[0] = g_pad_release[1] = true;
+                ps2::clear_pad_presses(0);
+                ps2::clear_pad_presses(1);
+                if (g_pad_log) std::fprintf(stderr, "[pad] window lost the focus: releasing both controller ports\n");
             }
             apply_mouse_mode();
         }
@@ -1428,14 +1489,15 @@ bool no_limit() {
 // that takes its sound in large blocks (wireless headsets over WASAPI) then makes the frames uneven: seven of 20 ms, one of 30 ms, one
 // of 3 ms, about six times a second (measured with Urban Reign and a Corsair HS80), which shows as judder in every camera pan even
 // at a steady 50 fps. By default the clock paces the game instead, one frame every 1/50 or 1/60 s, and the sound only steers that
-// clock: frames up to 1% longer while more sound than kSteerMs is waiting, up to 1% shorter while less. The sound stretcher still
+// clock: frames up to 1% longer while more sound than steer_ms() is waiting, up to 1% shorter while less. The sound stretcher still
 // covers a game that runs slow.
 bool audio_paced() {
     static const bool on = ps2::os::env("PS2_PACE") == "audio";
     return on;
 }
 
-constexpr double kSteerMs = 90.0;  // the sound the clock-paced game keeps waiting for the device: enough that a device taking large blocks does not dip it under the stretcher's gap guard (~45 ms with a 20 ms frame), which would stretch the sound for no reason
+// The sound the clock-paced game keeps waiting for the device comes from the stretcher (SoundPipe::steer_ms): 90 ms while the game keeps up,
+// more while it is stretched, so a long frame does not drain the queue.
 
 // Waits until the performance counter reaches `target`: sleeps while more than 2 ms are left, then spins, for a frame edge within
 // a few microseconds (SDL_Delay alone wakes up to a millisecond late, which is the unevenness this is meant to remove).
@@ -1457,7 +1519,8 @@ void pace() {
         g_pipe->frame(audio_seconds());
         const double started = audio_seconds();
         const double frequency = static_cast<double>(SDL_GetPerformanceFrequency());
-        const double steer = std::clamp((g_pipe->queued_ms() - kSteerMs) / kSteerMs * 0.02, -0.01, 0.01);
+        const double steer_ms = g_pipe->steer_ms();
+        const double steer = std::clamp((g_pipe->queued_ms() - steer_ms) / steer_ms * 0.02, -0.01, 0.01);
         const auto period = static_cast<std::uint64_t>(frequency / (ps2::g_options.pal ? 50.0 : 60000.0 / 1001.0) * (1.0 + steer));
         const std::uint64_t now = SDL_GetPerformanceCounter();
         // more than two frames behind (a load, a hold): start counting again from now rather than rushing to catch up
@@ -1469,7 +1532,7 @@ void pace() {
         }
         // a device that takes far less than the game makes (or none at all) must still hold the game: the old wait, as a ceiling
         const double hold = audio_seconds();
-        while (g_pipe->queued_ms() > 3.0 * kSteerMs && audio_seconds() - hold < 1.0) SDL_Delay(1);
+        while (g_pipe->queued_ms() > 3.0 * steer_ms && audio_seconds() - hold < 1.0) SDL_Delay(1);
         const double waited = audio_seconds() - started;
         g_pipe->note_wait(waited);
         note_audio();
@@ -1863,6 +1926,46 @@ void while_window_answers(const std::function<void()> &work) {
     helper.join();
 }
 
+namespace {
+SDL_Rect display_bounds(int requested) {
+    const int count = SDL_GetNumVideoDisplays();
+    const int index = count > 0 ? std::clamp(requested, 0, count - 1) : 0;
+    SDL_Rect rect{0, 0, 960, 720};
+    if (count > 0) SDL_GetDisplayBounds(index, &rect);
+    return rect;
+}
+
+int env_window_mode(bool fullscreen) {
+    const std::string text = ps2::os::env("PS2_WINDOW_MODE");
+    if (!text.empty()) return std::clamp(std::atoi(text.c_str()), 0, 2);
+    return fullscreen ? 2 : 0;
+}
+
+// Window mode changed live from the front-end (0 windowed resizable, 1 borderless on the selected monitor, 2 fullscreen desktop).
+void apply_window_mode(SDL_Window *window, int mode, bool widescreen) {
+    if (!window) return;
+    const bool full = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (mode == 2) {
+        if (!full) SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+        return;
+    }
+    if (full) SDL_SetWindowFullscreen(window, 0);
+    if (mode == 1) {
+        const int count = SDL_GetNumVideoDisplays();
+        int monitor = std::max(0, std::atoi(ps2::os::env("PS2_MONITOR").c_str()));
+        if (count > 0 && monitor >= count) monitor = count - 1;
+        SDL_Rect bounds{0, 0, 960, 720};
+        if (count > 0) SDL_GetDisplayBounds(monitor, &bounds);
+        SDL_SetWindowBordered(window, SDL_FALSE);
+        SDL_SetWindowPosition(window, bounds.x, bounds.y);
+        SDL_SetWindowSize(window, bounds.w, bounds.h);
+    } else {
+        SDL_SetWindowBordered(window, SDL_TRUE);
+        SDL_SetWindowSize(window, widescreen ? 1280 : 960, 720);
+    }
+}
+}  // namespace
+
 bool open_window(bool fullscreen) {
     const std::string script = ps2::os::env("PS2_PAD_SCRIPT"), pad_log = ps2::os::env("PS2_PAD_LOG"), no_beep = ps2::os::env("PS2_NO_BEEP");
     g_beep_on = no_beep.empty() || no_beep == "0";
@@ -1908,19 +2011,36 @@ bool open_window(bool fullscreen) {
     if (!g_sharp_locked && g_keys.sharp_2d >= 0) ps2::os::set_env("PS2_SHARP_2D", std::to_string(g_keys.sharp_2d));
     g_sharp_now = ps2::os::env("PS2_SHARP_2D").empty() ? 1 : std::clamp(std::atoi(ps2::os::env("PS2_SHARP_2D").c_str()), 0, 2);
     g_sharp_next = g_sharp_locked ? g_sharp_now : (g_keys.sharp_2d >= 0 ? g_keys.sharp_2d : g_sharp_now);
-    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
+    // Display settings taken from BT3-Recomp: PS2_WINDOW_MODE (0 windowed resizable, 1 borderless, 2 fullscreen on the chosen
+    // monitor), PS2_MONITOR (0-based display) and PS2_WINDOW_W / PS2_WINDOW_H (windowed size); they override --fullscreen.
+    const int win_mode = env_window_mode(fullscreen);
+    const int monitor = std::max(0, std::atoi(ps2::os::env("PS2_MONITOR").c_str()));
+    const SDL_Rect bounds = display_bounds(monitor);
+    int win_w = std::atoi(ps2::os::env("PS2_WINDOW_W").c_str());
+    int win_h = std::atoi(ps2::os::env("PS2_WINDOW_H").c_str());
+    if (win_w < 320) win_w = ps2::g_options.widescreen ? 1280 : 960;
+    if (win_h < 240) win_h = 720;
+    const int create_w = win_mode == 1 ? (bounds.w > 0 ? bounds.w : win_w) : win_w;
+    const int create_h = win_mode == 1 ? (bounds.h > 0 ? bounds.h : win_h) : win_h;
+    const int create_x = bounds.x + (bounds.w - create_w) / 2;
+    const int create_y = bounds.y + (bounds.h - create_h) / 2;
+    Uint32 flags = SDL_WINDOW_ALLOW_HIGHDPI | (win_mode == 0 ? SDL_WINDOW_RESIZABLE : 0u) | (win_mode == 1 ? SDL_WINDOW_BORDERLESS : 0u);
 #ifdef __APPLE__
     if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_METAL;
 #endif
     g_game_title = ps2::os::env("PS2_WINDOW_TITLE");
     const std::string initial_title = g_game_title.empty() ? g_speed_title : g_game_title + "   |   " + g_speed_title;
-    g_window = SDL_CreateWindow(initial_title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ps2::g_options.widescreen ? 1280 : 960, 720, flags);
+    g_window = SDL_CreateWindow(initial_title.c_str(), create_x, create_y, create_w, create_h, flags);
     if (!g_window) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
     }
+    std::fprintf(stderr, "[video] window mode=%d (%s) monitor=%d size=%dx%d%s\n", win_mode,
+                 win_mode == 0 ? "windowed" : win_mode == 1 ? "borderless" : "fullscreen", monitor, create_w, create_h,
+                 win_mode == 2 ? " + fullscreen desktop" : "");
     SDL_ShowWindow(g_window);
     SDL_RaiseWindow(g_window);
+    if (win_mode == 2) SDL_SetWindowFullscreen(g_window, SDL_WINDOW_FULLSCREEN_DESKTOP);
 #ifdef _WIN32
     SDL_SysWMinfo wm_info;
     SDL_VERSION(&wm_info.version);
@@ -1977,6 +2097,174 @@ bool open_window(bool fullscreen) {
                  g_keys.inputs[keymap::Menu].empty() ? "" : (" or " + keymap::input_name(g_keys.inputs[keymap::Menu][0])).c_str());
     g_notice_until = SDL_GetTicks() + 30000;
     refresh_title();
+    apply_mouse_mode();
+    return true;
+}
+
+// The runner's own front-end (--frontend, host/frontend.cpp): the first screen over the very window the game will use. It borrows
+// the SDL renderer (the game's own present is set up later by run_window; on the WebGPU path attach_gpu takes the window after
+// this returns), so no second window and no second process. When PLAY is chosen the renderer and its texture are gone and the
+// caller continues into the game; when SALIR is chosen the window is closed here and the caller returns from main.
+bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state) {
+    SDL_ShowCursor(SDL_ENABLE);
+    SDL_SetWindowTitle(g_window, "Tony Hawk's Downhill Jam - front-end");
+    SDL_SetWindowMinimumSize(g_window, 640, 360);
+    if (!g_renderer && !create_renderer()) {
+        // No drawing possible: a screen the player cannot see is worse than the game. Boot it as if PLAY had been chosen.
+        std::fprintf(stderr, "[frontend] no renderer (%s): booting the game directly\n", SDL_GetError());
+        SDL_ShowCursor(SDL_DISABLE);
+        apply_mouse_mode();
+        return true;
+    }
+    quickmenu::Picture picture;
+    SDL_Texture *texture = nullptr;
+    int texture_w = 0, texture_h = 0;
+    bool running = true, play = false, dirty = true;
+    int applied_mode = state.window_mode;
+    const Uint32 started = SDL_GetTicks();
+    const auto env_ms = [](const char *name) -> Uint32 {
+        const std::string text = ps2::os::env(name);
+        const long value = std::atol(text.c_str());
+        return value > 0 ? static_cast<Uint32>(value) : 0u;
+    };
+    // Test aids, not part of the product: a front-end check with no keyboard can choose for the player after a moment.
+    const Uint32 auto_play = env_ms("PS2_FE_AUTOPLAY"), auto_quit = env_ms("PS2_FE_AUTOQUIT");
+    {
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(g_window, &w, &h);
+        std::fprintf(stderr, "[frontend] window %dx%d, settings %s, profile %s%s\n", w, h, settings.file.empty() ? "(none)" : settings.file.c_str(),
+                     state.profile_names.empty() ? "default" : state.profile_names[state.profile].c_str(),
+                     auto_play || auto_quit ? " (automatic test choice armed)" : "");
+    }
+    while (running) {
+        if (auto_play || auto_quit) {
+            const Uint32 elapsed = SDL_GetTicks() - started;
+            if (auto_quit && elapsed >= auto_quit) { play = false; running = false; break; }
+            if (auto_play && elapsed >= auto_play) { play = true; running = false; break; }
+        }
+        if (applied_mode != state.window_mode) {
+            apply_window_mode(g_window, state.window_mode, state.widescreen);
+            applied_mode = state.window_mode;
+            dirty = true;
+        }
+        if (dirty) {
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(g_window, &w, &h);
+            if (w <= 0 || h <= 0) {
+                w = 960;
+                h = 720;
+            }
+            frontend::draw(settings, state, w, h, picture);
+            if (!texture || texture_w != picture.width || texture_h != picture.height) {
+                if (texture) SDL_DestroyTexture(texture);
+                texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, picture.width, picture.height);
+                texture_w = picture.width;
+                texture_h = picture.height;
+            }
+            if (texture) SDL_UpdateTexture(texture, nullptr, picture.rgba.data(), picture.width * 4);
+            SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);
+            SDL_RenderClear(g_renderer);
+            if (texture) SDL_RenderCopy(g_renderer, texture, nullptr, nullptr);
+            SDL_RenderPresent(g_renderer);
+            dirty = false;
+        }
+        SDL_Event event;
+        if (!SDL_WaitEventTimeout(&event, 16)) {
+            const Uint32 elapsed = SDL_GetTicks() - started;
+            if (auto_quit && elapsed >= auto_quit) { play = false; running = false; }
+            else if (auto_play && elapsed >= auto_play) { play = true; running = false; }
+            dirty = true;  // the selected button pulses and its sheen moves: redraw the front-end at ~60 fps
+            continue;
+        }
+        frontend::Action action = frontend::Action::none;
+        do {
+            if (event.type == SDL_QUIT) { play = false; running = false; }
+            else if (event.type == SDL_WINDOWEVENT &&
+                     (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || event.window.event == SDL_WINDOWEVENT_EXPOSED || event.window.event == SDL_WINDOWEVENT_RESTORED))
+                dirty = true;
+            else if (event.type == SDL_KEYDOWN && !event.key.repeat) {
+                switch (event.key.keysym.sym) {
+                case SDLK_UP: frontend::move(state, -1); dirty = true; break;
+                case SDLK_DOWN: frontend::move(state, 1); dirty = true; break;
+                case SDLK_LEFT: frontend::side(state, -1, settings); dirty = true; break;
+                case SDLK_RIGHT: frontend::side(state, 1, settings); dirty = true; break;
+                case SDLK_RETURN:
+                case SDLK_KP_ENTER:
+                case SDLK_SPACE: action = frontend::confirm(state, settings); dirty = true; break;
+                case SDLK_ESCAPE:
+                case SDLK_BACKSPACE:
+                    if (!frontend::back(state)) { play = false; running = false; }
+                    dirty = true;
+                    break;
+                default: break;
+                }
+            } else if (event.type == SDL_CONTROLLERBUTTONDOWN) {
+                switch (event.cbutton.button) {
+                case SDL_CONTROLLER_BUTTON_DPAD_UP: frontend::move(state, -1); dirty = true; break;
+                case SDL_CONTROLLER_BUTTON_DPAD_DOWN: frontend::move(state, 1); dirty = true; break;
+                case SDL_CONTROLLER_BUTTON_DPAD_LEFT: frontend::side(state, -1, settings); dirty = true; break;
+                case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: frontend::side(state, 1, settings); dirty = true; break;
+                case SDL_CONTROLLER_BUTTON_A:
+                case SDL_CONTROLLER_BUTTON_START: action = frontend::confirm(state, settings); dirty = true; break;
+                case SDL_CONTROLLER_BUTTON_B:
+                case SDL_CONTROLLER_BUTTON_BACK:
+                    if (!frontend::back(state)) { play = false; running = false; }
+                    dirty = true;
+                    break;
+                default: break;
+                }
+            } else if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT) {
+                // the picture is in window pixels; a mouse event in a scaled (HiDPI) window is in points
+                int pixel_w = 0, pixel_h = 0, point_w = 0, point_h = 0;
+                SDL_GetWindowSizeInPixels(g_window, &pixel_w, &pixel_h);
+                SDL_GetWindowSize(g_window, &point_w, &point_h);
+                const double scale_x = point_w > 0 ? static_cast<double>(pixel_w) / point_w : 1.0;
+                const double scale_y = point_h > 0 ? static_cast<double>(pixel_h) / point_h : 1.0;
+                const int index = frontend::hit(state, static_cast<int>(event.button.x * scale_x), static_cast<int>(event.button.y * scale_y));
+                if (index >= 0) {
+                    if (state.screen == 0) state.selected = index;
+                    else state.row = index;
+                    action = frontend::confirm(state, settings);
+                    dirty = true;
+                }
+            } else if (event.type == SDL_MOUSEWHEEL) {
+                frontend::move(state, event.wheel.y > 0 ? -1 : 1);
+                dirty = true;
+            }
+            if (action == frontend::Action::play) { play = true; running = false; }
+            else if (action == frontend::Action::quit) { play = false; running = false; }
+        } while (running && SDL_PollEvent(&event));
+    }
+    if (texture) SDL_DestroyTexture(texture);
+    if (g_renderer) {
+        SDL_DestroyRenderer(g_renderer);
+        g_renderer = nullptr;
+    }
+    if (!play) {
+        std::fprintf(stderr, "[frontend] salir\n");
+        if (g_window) SDL_DestroyWindow(g_window);
+        g_window = nullptr;
+        finish_audio();
+        SDL_Quit();
+        return false;
+    }
+    // PLAY: the profile chosen in Configuracion is the one this run plays with, and the switches are this run's too. The keys
+    // that chose PLAY must not reach the game as its first input.
+    frontend::apply_environment(settings, state.profile < static_cast<int>(state.profile_names.size()) ? state.profile_names[state.profile] : settings.profile);
+    // The choices made in Configuracion win over settings.json env for this boot.
+    ps2::os::set_env("PS2_SCALE", std::to_string(state.scale));
+    ps2::os::set_env("PS2_SHARP_2D", std::to_string(state.sharp));
+    ps2::os::set_env("PS2_BILINEAR", state.tex_filter == 2 ? "0" : "1");
+    ps2::os::set_env("PS2_FORCE_BILINEAR", state.tex_filter == 1 ? "1" : "0");
+    ps2::os::set_env("PS2_WINDOW_MODE", std::to_string(state.window_mode));
+    std::fprintf(stderr, "[frontend] video: mode=%d scale=%dx text=%d filter=%d\n", state.window_mode, state.scale, state.sharp, state.tex_filter);
+    ps2::g_options.widescreen = state.widescreen;
+    SDL_FlushEvents(SDL_KEYDOWN, SDL_KEYUP);
+    SDL_FlushEvents(SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLERBUTTONUP);
+    SDL_FlushEvents(SDL_MOUSEBUTTONDOWN, SDL_MOUSEBUTTONUP);
+    g_notice_text = kStartNotice;
+    refresh_title();
+    SDL_ShowCursor(SDL_DISABLE);
     apply_mouse_mode();
     return true;
 }

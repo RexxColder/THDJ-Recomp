@@ -170,6 +170,15 @@ std::string entry_text(int i, const Values &v, bool quit_armed) {
 
 }  // namespace
 
+void fill_rect(Picture &picture, int x, int y, int width, int height, std::uint32_t color) {
+    Canvas{picture}.fill(x, y, width, height, color);
+}
+
+void draw_text(Picture &picture, int x, int y, int scale, const std::string &line, std::uint32_t color) {
+    if (scale < 1) scale = 1;
+    Canvas{picture}.text(x, y, scale, line, color);
+}
+
 int Menu::count() const { return page_ == Page::keys ? key_rows_ + 2 : kEntries; }
 
 void Menu::fit() {

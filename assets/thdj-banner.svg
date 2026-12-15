@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="400" viewBox="0 0 1280 400" role="img" aria-label="THDJ-Recomp — Tony Hawk's Downhill Jam para PC">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#07090f"/>
+      <stop offset="0.55" stop-color="#130b12"/>
+      <stop offset="1" stop-color="#2a0d10"/>
+    </linearGradient>
+    <radialGradient id="glowRed" cx="0.82" cy="0.18" r="0.55">
+      <stop offset="0" stop-color="#ff3b30" stop-opacity="0.45"/>
+      <stop offset="0.45" stop-color="#ff5a1f" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowAmber" cx="0.12" cy="0.95" r="0.6">
+      <stop offset="0" stop-color="#ff8a00" stop-opacity="0.24"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff3b30"/>
+      <stop offset="0.55" stop-color="#ff7a1a"/>
+      <stop offset="1" stop-color="#ffc857"/>
+    </linearGradient>
+    <linearGradient id="title" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.6" stop-color="#ffe9db"/>
+      <stop offset="1" stop-color="#ffb48a"/>
+    </linearGradient>
+    <linearGradient id="ramp" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff7a1a" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#ff3b30" stop-opacity="0.15"/>
+    </linearGradient>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="9"/>
+    </filter>
+    <filter id="softer" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2.2"/>
+    </filter>
+    <pattern id="grid" width="44" height="44" patternUnits="userSpaceOnUse">
+      <path d="M 44 0 L 0 0 0 44" fill="none" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Backdrop -->
+  <rect width="1280" height="400" rx="22" fill="url(#bg)"/>
+  <rect width="1280" height="400" rx="22" fill="url(#grid)"/>
+  <rect width="1280" height="400" rx="22" fill="url(#glowRed)"/>
+  <rect width="1280" height="400" rx="22" fill="url(#glowAmber)"/>
+  <rect x="1.5" y="1.5" width="1277" height="397" rx="21" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1.5"/>
+
+  <!-- Speed lines -->
+  <g stroke="url(#accent)" stroke-linecap="round" opacity="0.5">
+    <line x1="760" y1="72" x2="1010" y2="72" stroke-width="2" opacity="0.55"/>
+    <line x1="840" y1="92" x2="1140" y2="92" stroke-width="3" opacity="0.35"/>
+    <line x1="720" y1="116" x2="940" y2="116" stroke-width="2" opacity="0.45"/>
+    <line x1="880" y1="304" x2="1180" y2="304" stroke-width="2" opacity="0.3"/>
+    <line x1="780" y1="330" x2="1100" y2="330" stroke-width="3" opacity="0.25"/>
+  </g>
+
+  <!-- Abstract ramp / half-pipe and skateboard -->
+  <g transform="translate(790 20)">
+    <path d="M 20 300 C 60 300 80 250 110 200 C 145 142 200 120 265 128 C 330 136 360 180 380 235 C 392 266 410 286 442 290"
+          fill="none" stroke="url(#ramp)" stroke-width="26" stroke-linecap="round" filter="url(#soft)" opacity="0.5"/>
+    <path d="M 20 300 C 60 300 80 250 110 200 C 145 142 200 120 265 128 C 330 136 360 180 380 235 C 392 266 410 286 442 290"
+          fill="none" stroke="url(#accent)" stroke-width="5" stroke-linecap="round" opacity="0.92"/>
+    <path d="M 20 322 C 70 322 96 268 128 220 C 160 172 205 152 258 158"
+          fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="2" stroke-dasharray="3 9"/>
+    <circle cx="110" cy="200" r="5" fill="#ffc857" opacity="0.9"/>
+    <circle cx="265" cy="128" r="4" fill="#ff7a1a" opacity="0.9"/>
+    <circle cx="380" cy="235" r="4" fill="#ff3b30" opacity="0.85"/>
+
+    <!-- floating skateboard -->
+    <g transform="translate(300 58) rotate(-16)">
+      <rect x="-66" y="-4" width="132" height="12" rx="6" fill="#0b0d14" stroke="url(#accent)" stroke-width="2.5"/>
+      <rect x="-52" y="-2" width="44" height="3" rx="1.5" fill="#ff7a1a" opacity="0.85"/>
+      <circle cx="-38" cy="16" r="8" fill="#0b0d14" stroke="#ffc857" stroke-width="2"/>
+      <circle cx="38" cy="16" r="8" fill="#0b0d14" stroke="#ffc857" stroke-width="2"/>
+      <circle cx="-38" cy="16" r="2.4" fill="#ffc857"/>
+      <circle cx="38" cy="16" r="2.4" fill="#ffc857"/>
+    </g>
+    <!-- glow dot trail -->
+    <g fill="#ff7a1a">
+      <circle cx="150" cy="60" r="2.5" opacity="0.7"/>
+      <circle cx="128" cy="78" r="1.8" opacity="0.5"/>
+      <circle cx="112" cy="96" r="1.3" opacity="0.35"/>
+    </g>
+  </g>
+
+  <!-- Eyebrow -->
+  <g transform="translate(72 64)">
+    <rect x="0" y="0" width="342" height="32" rx="16" fill="#ffffff" fill-opacity="0.055" stroke="#ffffff" stroke-opacity="0.14"/>
+    <circle cx="19" cy="16" r="4.5" fill="#ff3b30"/>
+    <text x="34" y="21" font-family="'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" letter-spacing="2.1" fill="#ffd9c7">PS2 STATIC RECOMPILATION · SLUS-21456</text>
+  </g>
+
+  <!-- Title -->
+  <text x="68" y="172" font-family="'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="92" font-weight="800" letter-spacing="-2.5" fill="url(#title)">THDJ<tspan fill="url(#accent)">-</tspan>RECOMP</text>
+
+  <!-- Subtitle -->
+  <text x="74" y="218" font-family="'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="25" font-weight="600" fill="#ffc3a1">Tony Hawk's Downhill Jam — PS2 → PC nativo</text>
+  <text x="74" y="247" font-family="'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15.5" font-weight="400" fill="#c9cdd8" opacity="0.92">Recompilación estática EE + VU · WebGPU · SDL2 · 60 fps en carrera 1P / 2P</text>
+
+  <!-- Feature chips -->
+  <g font-family="'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700">
+    <g transform="translate(74 292)">
+      <rect x="0" y="0" width="172" height="36" rx="18" fill="#ff3b30" fill-opacity="0.13" stroke="#ff5a3c" stroke-opacity="0.55"/>
+      <text x="86" y="23" text-anchor="middle" fill="#ffd7cb">EE · VU 100 % AOT</text>
+    </g>
+    <g transform="translate(260 292)">
+      <rect x="0" y="0" width="190" height="36" rx="18" fill="#ff8a00" fill-opacity="0.12" stroke="#ff9d3c" stroke-opacity="0.5"/>
+      <text x="95" y="23" text-anchor="middle" fill="#ffe0bd">IOP AOT en progreso</text>
+    </g>
+    <g transform="translate(464 292)">
+      <rect x="0" y="0" width="178" height="36" rx="18" fill="#4cc9f0" fill-opacity="0.11" stroke="#63d2f4" stroke-opacity="0.45"/>
+      <text x="89" y="23" text-anchor="middle" fill="#d3f3ff">WebGPU + SDL2</text>
+    </g>
+    <g transform="translate(656 292)">
+      <rect x="0" y="0" width="150" height="36" rx="18" fill="#2a9d8f" fill-opacity="0.13" stroke="#3fb8a9" stroke-opacity="0.5"/>
+      <text x="75" y="23" text-anchor="middle" fill="#c9f5ee">Front-end propio</text>
+    </g>
+  </g>
+
+  <text x="74" y="366" font-family="'Segoe UI', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" letter-spacing="1.6" font-weight="600" fill="#8f96a8">TRAÉ TU PROPIO DISCO · SIN DATOS DEL JUEGO EN EL REPO · MIT</text>
+</svg>

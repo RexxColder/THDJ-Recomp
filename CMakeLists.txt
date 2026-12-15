@@ -16,6 +16,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(PS2_GENERATED "" CACHE PATH "Folder with the C++ generated for a game")
 set(PS2_RUNTIME_LIB "" CACHE FILEPATH "libps2runtime.a built earlier from this source tree (scripts/runtime.sh); a game links it instead of compiling the runtime again")
 
+# IOP AOT (recomp/iop/): the game's IRX modules translated to C++ at build time.  The output is
+# derived from Sony/ps2sdk code and the game's own disc, so it goes to the build folder and is never
+# part of the source tree.  With PS2_IOP_AOT_IRX empty nothing is translated and the interpreter
+# runs every module; PS2_IOP_AOT (runtime) still defaults to 0 even when translations are built.
+set(PS2_IOP_AOT_IRX "" CACHE PATH "Folder with the game's IOP *.IRX modules to translate (empty: none)")
+set(PS2_IOP_AOT_MODULES "SIO2MAN:0x20000" CACHE STRING "IRX modules to translate, NAME:BASE entries separated by ';'")
+set(PS2_IOP_AOT_GENERATED "${CMAKE_BINARY_DIR}/iop_aot" CACHE PATH "Folder for the translated IOP modules")
+
 # ps2run.exe with no DLL next to it (SDL2 and winpthread linked in): the single-file pack (scripts/extract_disc.py bundle). The normal Windows build
 # keeps SDL2.dll beside the program.
 option(PS2_WIN_STATIC "Link ps2run.exe fully static, for the single-file pack" OFF)
@@ -49,6 +57,14 @@ if(NOT EMSCRIPTEN)
     add_executable(vurecomp recomp/vurecomp.cpp recomp/vurecomp_gen.cpp)
     target_include_directories(vurecomp PRIVATE runtime/include)
     target_compile_options(vurecomp PRIVATE -Wall -Wextra)
+
+    # R3000/MIPS I -> C++ for the IOP's IRX modules (runtime/src/iop/iop_native.hpp); see recomp/iop/README.md.
+    add_executable(ioprecomp
+        recomp/iop/main.cpp
+        recomp/iop/r3000.cpp
+        recomp/iop/codegen.cpp)
+    target_include_directories(ioprecomp PRIVATE runtime/include)
+    target_compile_options(ioprecomp PRIVATE -Wall -Wextra)
 
     # chdunpack: unpacks a .chd disc image on all cores (recomp/chdunpack/). scripts/port.sh uses it when it is built and
     # falls back to scripts/chd.py when it is not. Plain C++20, no libraries; on Windows linked static so it needs no DLL of the compiler.
@@ -87,6 +103,7 @@ else()
         runtime/src/inflate.cpp
         runtime/src/dmac.cpp
         runtime/src/vif.cpp
+        runtime/src/seam_mesh.cpp
         runtime/src/vu_micro.cpp
         runtime/src/vu_jit.cpp
         runtime/src/vu_jit_web.cpp
@@ -100,6 +117,7 @@ else()
         runtime/src/gs/queue.cpp
         runtime/src/gs/raster.cpp
         runtime/src/iop/cpu.cpp
+        runtime/src/iop/native.cpp
         runtime/src/iop/kernel.cpp
         runtime/src/iop/libs.cpp
         runtime/src/iop/hw.cpp
@@ -278,7 +296,7 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
         list(APPEND PS2_HW_SOURCES "${PS2_HW_WGSL}" "${PS2_HW_SYNC_WGSL}" "${PS2_CACHE_WGSL}")
     endif()
     if(NOT PS2_PREBUILT)
-        target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/tiles.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" ${PS2_HW_SOURCES})
+        target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/seam_gpu.cpp runtime/src/gs/gpu/tiles.cpp runtime/src/gs/gpu/texpack.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" ${PS2_HW_SOURCES})
     endif()
     target_compile_definitions(ps2runtime ${PS2_API} PS2_GPU)
     if(EMSCRIPTEN)
@@ -417,6 +435,25 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(ps2iopdecodetest PRIVATE ps2runtime)
     if(WIN32)
         target_link_libraries(ps2iopdecodetest PRIVATE synchronization)
+    endif()
+    # a translated MIPS I test program against the interpreter, instruction by instruction, with
+    # random registers and memory (no game needed): ninja ps2iopaottest && ./ps2iopaottest tests/iop_aot_program.bin
+    set(PS2_IOP_AOT_TEST_DIR "${CMAKE_BINARY_DIR}/iop_aot_test")
+    add_custom_command(OUTPUT "${PS2_IOP_AOT_TEST_DIR}/iop_test_aot.cpp" "${PS2_IOP_AOT_TEST_DIR}/iop_test_aot.hpp"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PS2_IOP_AOT_TEST_DIR}"
+        COMMAND ioprecomp "${CMAKE_SOURCE_DIR}/tests/iop_aot_program.bin" --raw --name TEST_AOT --base 0x20000
+                --allow-partial
+                --out "${PS2_IOP_AOT_TEST_DIR}/iop_test_aot.cpp" --header "${PS2_IOP_AOT_TEST_DIR}/iop_test_aot.hpp"
+        DEPENDS ioprecomp "${CMAKE_SOURCE_DIR}/tests/iop_aot_program.bin"
+        COMMENT "ioprecomp tests/iop_aot_program.bin"
+        VERBATIM)
+    add_executable(ps2iopaottest EXCLUDE_FROM_ALL tests/iop_aot.cpp
+        "${PS2_IOP_AOT_TEST_DIR}/iop_test_aot.cpp")
+    target_include_directories(ps2iopaottest PRIVATE runtime/src/iop "${PS2_IOP_AOT_TEST_DIR}")
+    target_link_libraries(ps2iopaottest PRIVATE ps2runtime)
+    set_source_files_properties("${PS2_IOP_AOT_TEST_DIR}/iop_test_aot.cpp" PROPERTIES COMPILE_OPTIONS "-Wno-unused-label")
+    if(WIN32)
+        target_link_libraries(ps2iopaottest PRIVATE synchronization)
     endif()
     # modload #9 and cdvdman #44 (Tales of Destiny 2 / Director's Cut, no game needed): ninja ps2talestest
     add_executable(ps2talestest EXCLUDE_FROM_ALL tests/iop_tales.cpp)
@@ -578,6 +615,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2dmachcrstoptest PRIVATE synchronization)
     endif()
+    # D_CTRL.DMAE holds channels started while clear, together with the D_ENABLEW hold (no game needed): ninja ps2dmacdmaetest
+    add_executable(ps2dmacdmaetest EXCLUDE_FROM_ALL tests/dmac_dmae.cpp)
+    target_include_directories(ps2dmacdmaetest PRIVATE runtime/src)
+    target_link_libraries(ps2dmacdmaetest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2dmacdmaetest PRIVATE synchronization)
+    endif()
     # a sound stream sent by auto-DMA moves the IOP DMA channel's address on as the chip takes it in (issue 100, GTA Vice City, no game needed): ninja ps2admaprogresstest
     add_executable(ps2admaprogresstest EXCLUDE_FROM_ALL tests/adma_progress.cpp)
     target_include_directories(ps2admaprogresstest PRIVATE runtime/src)
@@ -669,6 +713,13 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(ps2viftest PRIVATE ps2runtime)
     if(WIN32)
         target_link_libraries(ps2viftest PRIVATE synchronization)
+    endif()
+    # a VIF1 reset clears the PATH3 mask and lets the packets it held go to the GS (no game needed): ninja ps2vif_fbrsttest
+    add_executable(ps2vif_fbrsttest EXCLUDE_FROM_ALL tests/vif_fbrst.cpp)
+    target_include_directories(ps2vif_fbrsttest PRIVATE runtime/src)
+    target_link_libraries(ps2vif_fbrsttest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2vif_fbrsttest PRIVATE synchronization)
     endif()
     # VIF1 GS-to-RAM DMA completes separately from a pending upload (TimeSplitters 2, no game needed): ninja ps2vifreadbacktest
     add_executable(ps2vifreadbacktest EXCLUDE_FROM_ALL tests/vif_readback_dma.cpp)
@@ -768,6 +819,41 @@ if(PS2_GENERATED)
 
     add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
+    # The translated IOP modules (recomp/iop/ioprecomp.cpp), when a folder of IRX files was given.
+    if(PS2_IOP_AOT_IRX AND NOT EMSCRIPTEN)
+        set(PS2_IOP_AOT_SOURCES)
+        foreach(entry IN LISTS PS2_IOP_AOT_MODULES)
+            string(REPLACE ":" ";" pair "${entry}")
+            list(LENGTH pair pair_len)
+            if(pair_len LESS 2)
+                message(WARNING "PS2_IOP_AOT_MODULES: '${entry}' is not NAME:BASE; ignored")
+                continue()
+            endif()
+            list(GET pair 0 mod_name)
+            list(GET pair 1 mod_base)
+            string(TOLOWER "${mod_name}" mod_lower)
+            set(irx "${PS2_IOP_AOT_IRX}/${mod_name}.IRX")
+            if(NOT EXISTS "${irx}")
+                message(WARNING "PS2_IOP_AOT_IRX: ${irx} not found; ${mod_name} stays interpreted")
+                continue()
+            endif()
+            set(iop_cpp "${PS2_IOP_AOT_GENERATED}/iop_${mod_lower}.cpp")
+            set(iop_hpp "${PS2_IOP_AOT_GENERATED}/iop_${mod_lower}.hpp")
+            add_custom_command(OUTPUT "${iop_cpp}" "${iop_hpp}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${PS2_IOP_AOT_GENERATED}"
+                COMMAND ioprecomp "${irx}" --name "${mod_name}" --base "${mod_base}" --allow-partial --out "${iop_cpp}" --header "${iop_hpp}"
+                DEPENDS ioprecomp "${irx}"
+                COMMENT "ioprecomp ${mod_name} (base ${mod_base})"
+                VERBATIM)
+            list(APPEND PS2_IOP_AOT_SOURCES "${iop_cpp}")
+        endforeach()
+        if(PS2_IOP_AOT_SOURCES)
+            target_sources(ps2run PRIVATE ${PS2_IOP_AOT_SOURCES})
+            target_include_directories(ps2run PRIVATE "${CMAKE_SOURCE_DIR}/runtime/src/iop" "${PS2_IOP_AOT_GENERATED}")
+            set_source_files_properties(${PS2_IOP_AOT_SOURCES} PROPERTIES COMPILE_OPTIONS "-Wno-unused-label")
+            message(STATUS "IOP AOT: ${PS2_IOP_AOT_MODULES} -> ${PS2_IOP_AOT_GENERATED}")
+        endif()
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_sources(ps2run PRIVATE host/profile.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)
@@ -801,9 +887,19 @@ if(PS2_GENERATED)
         list(APPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/third_party/sdl2")
         set(SDL2_NO_MWINDOWS ON)
     endif()
+    option(PS2_FREETYPE "Smooth text in the runner front-end with FreeType (falls back to the built-in pixel font when unavailable)" ON)
     find_package(SDL2 QUIET)
     if(SDL2_FOUND AND NOT EMSCRIPTEN)
-        target_sources(ps2run PRIVATE host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        if(PS2_FREETYPE)
+            find_package(Freetype QUIET)
+        endif()
+        target_sources(ps2run PRIVATE host/window.cpp host/frontend.cpp host/frontend_ui.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        if(TARGET Freetype::Freetype)
+            target_link_libraries(ps2run PRIVATE Freetype::Freetype)
+            target_compile_definitions(ps2run PRIVATE PS2_HAVE_FREETYPE)
+        else()
+            message(STATUS "FreeType not found or disabled: the front-end draws its text with the built-in pixel font")
+        endif()
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         if(WIN32 AND PS2_WIN_STATIC AND TARGET SDL2::SDL2-static)
             target_link_libraries(ps2run PRIVATE SDL2::SDL2-static)
@@ -828,13 +924,28 @@ if(PS2_GENERATED)
                 add_custom_target(ps2run_dlls ALL ${PS2_DLL_COPIES} VERBATIM)
                 add_dependencies(ps2run ps2run_dlls)
             endif()
+            # The front-end looks for its logo and UI fonts in assets/ beside the program first (host/frontend_ui.cpp): copy the
+            # ones that exist there next to ps2run.exe, so the build folder is a complete portable folder.
+            set(PS2_FRONTEND_ASSETS)
+            foreach(f frontend-logo.png frontend-ui.ttf frontend-ui-regular.ttf frontend-ui-LICENSE.txt)
+                if(EXISTS "${CMAKE_SOURCE_DIR}/assets/${f}")
+                    list(APPEND PS2_FRONTEND_ASSETS "${CMAKE_SOURCE_DIR}/assets/${f}")
+                endif()
+            endforeach()
+            if(PS2_FRONTEND_ASSETS)
+                add_custom_target(ps2run_assets ALL
+                    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ps2run>/assets"
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PS2_FRONTEND_ASSETS} "$<TARGET_FILE_DIR:ps2run>/assets"
+                    VERBATIM)
+                add_dependencies(ps2run ps2run_assets)
+            endif()
             # A window (GUI) program, so a double-click or a shortcut opens no console window (-mwindows; SDL2_NO_MWINDOWS above
             # keeps SDL's own package from adding it). The entry point still reaches main() in host/main.cpp, which gives stdout
             # and stderr back: a pipe or file of the parent as it is, else the console of the parent, else NUL.
             set_target_properties(ps2run PROPERTIES WIN32_EXECUTABLE ON)
         endif()
         # the game controller path tested with SDL's virtual controllers, no game needed: ninja -C build/native-<game> ps2padtest
-        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/frontend.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
         target_include_directories(ps2padtest PRIVATE runtime/src)
         target_link_libraries(ps2padtest PRIVATE ps2runtime SDL2::SDL2)
     endif()

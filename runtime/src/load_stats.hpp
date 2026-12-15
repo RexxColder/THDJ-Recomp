@@ -8,7 +8,7 @@
 
 namespace ps2::cost {
 
-enum Part { kSync, kIopRun, kIopExec, kIopJobs, kSpuTick, kSifPump, kDisc, kParts };
+enum Part { kSync, kIopRun, kIopExec, kIopNative, kIopJobs, kSpuTick, kSifPump, kDisc, kParts };
 
 // read on first use, not when the program loads, so switches.txt can set it
 inline bool on() {

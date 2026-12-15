@@ -186,6 +186,9 @@ void set_pad_buttons(std::uint16_t pressed, int pad = 0);
 void set_pad_axis(int axis, std::uint8_t value, int pad = 0);
 void set_pad_pressure(int button, std::uint8_t value, int pad = 0);
 void set_pad_connected(int pad, bool connected);
+// Forget button downs that have not reached a frame boundary yet (the quick menu opened, or the window lost the focus): the game
+// must not receive a press that is no longer held. It does not change the buttons already in g_pad_in.
+void clear_pad_presses(int pad = 0);
 std::uint16_t pad_rumble(int pad = 0);
 // The pad state set above goes on to the controller ports at a frame boundary; a test with no frames calls this to take it over now.
 void latch_pads_now();
@@ -196,6 +199,10 @@ void flush_memory_card(bool hurry = false);
 // A copy of the memory card as the game sees it now (the file may be up to 50 frames behind). false when no card is in use. With
 // wait false the card is given up after a moment if a card command holds it.
 bool memory_card_image(std::vector<std::uint8_t> &out, bool wait);
+// True while the game's card writes are not on the file yet (the 50-frame writer has not run, or a failed write is
+// waiting for its next try). A save state or a load must not start then: it copies or rewinds the card driver, not the
+// card itself, so it could mix two saves. quick_keys.inc waits for this to fall.
+bool memory_card_busy();
 // For a crash handler (runtime/src/iop/sio2.cpp): the newest card goes to "<card>.crash.ps2" beside the card file, never over it.
 // Returns 0 when the card had not changed since it was last written, 1 when the copy was written (`where`, if not null, names it),
 // 2 when the card was busy, 3 when the copy could not be written. It prints nothing.

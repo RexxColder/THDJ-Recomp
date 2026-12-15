@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <stdexcept>
 #include <string>
 #include <functional>
@@ -39,8 +40,31 @@ void offset_set(int ctx, std::uint64_t value);
 bool any();  // PS2_TRACE_DRAWS is set: kick() looks at this flag instead of calling into the trace code for every shape
 }
 
+namespace snapshot {  // defined further down (PS2_SNAPSHOT), for the F9 report
+bool enabled();
+void frame_start(std::uint64_t frame);
+void primitive(const State &s, int needed);
+void offset_line(std::uint64_t frame, int ctx, int path, std::uint64_t value);
+void transfer_line(const State &s, std::uint64_t dir);
+}
+
 State g_state;
 std::uint32_t g_setup_generation = 0;
+namespace {
+bool g_seam_gpu_capture = false;
+State g_seam_gpu_state;
+std::uint32_t g_seam_gpu_draws = 0;
+}
+void seam_gpu_capture_begin() {
+    g_seam_gpu_capture = true;
+    g_seam_gpu_draws = 0;
+    g_seam_gpu_state = State{};
+}
+bool seam_gpu_capture_end(State &out) {
+    g_seam_gpu_capture = false;
+    out = g_seam_gpu_state;
+    return g_seam_gpu_draws != 0;
+}
 
 void serve_state(const void *payload);
 
@@ -686,13 +710,15 @@ const char *spec() {
 }
 
 bool any() {  // read on first use, not when the program loads, so switches.txt can set it
-    static const bool on = spec() != nullptr;
+    static const bool on = spec() != nullptr || snapshot::enabled();
     return on;
 }
 
 std::uint64_t g_frame = 0;  // frame of the draws the render side is doing now
 int g_path = 0;             // GIF path (1-3) of the data the render side is reading now (gif::render sets it; 0 before any)
 std::uint64_t g_number = 0; // primitives so far in this frame
+bool g_bgfill_scene = false; // a 2F40/2DC0 background draw was seen in this frame
+std::uint64_t g_bgfill_frame = ~0ull;
 std::string g_state;        // registers of the line being collected
 std::uint64_t g_first = 0, g_count = 0, g_line_frame = 0;
 int g_x0, g_y0, g_x1, g_y1;
@@ -716,6 +742,7 @@ void flush() {
 // An XYOFFSET write (A+D or REGLIST) in a traced frame: in order with the draws, so a sprite drawn with the offset before or after
 // the one meant for it shows (issue #128).
 void offset_set(int ctx, std::uint64_t value) {
+    if (snapshot::enabled()) snapshot::offset_line(g_frame, ctx, g_path, value);
     if (!traced(g_frame)) return;
     flush();
     std::fprintf(stderr, "[gs-ofs] f%llu after #%llu ctx%d path %d ofs %.4g,%.4g\n", static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(g_number), ctx,
@@ -723,6 +750,7 @@ void offset_set(int ctx, std::uint64_t value) {
 }
 
 void frame_start(std::uint64_t frame) {
+    if (snapshot::enabled()) snapshot::frame_start(frame);
     if (spec()) flush();
     g_frame = frame;
     g_number = 0;
@@ -783,6 +811,20 @@ void dump_texture(const State &s, std::uint64_t attr, const char *spec) {
 
 // Called for every primitive; false: skip drawing it (PS2_DRAW_RANGE).
 bool draw(const State &s, int needed) {
+    if (snapshot::enabled()) snapshot::primitive(s, needed);  // the F9 ring (PS2_SNAPSHOT), before any trace-only filter
+    // The 2F40/2DC0 background plane is present in the 3D scenes whose edge black is the void. It is not a
+    // trace-only path: every primitive goes through here, so the frame's flag is set before any filter.
+    if (g_bgfill_frame != g_frame) {
+        g_bgfill_frame = g_frame;
+        g_bgfill_scene = false;
+    }
+    {
+        std::uint64_t a = s.prim;
+        if (!(s.prmodecont & 1u)) a = (s.prim & 7u) | (s.prmode & ~7ull);
+        const Context &cx = s.ctx[(a >> 9) & 1u];
+        const std::uint32_t tbp = static_cast<std::uint32_t>(cx.tex0 & 0x3FFFu);
+        if (tbp == 0x2DC0u || tbp == 0x2F40u) g_bgfill_scene = true;
+    }
     if (!traced(g_frame)) [[likely]] return true;
     static const char *range = std::getenv("PS2_DRAW_RANGE");
     static const std::uint64_t first = range ? std::strtoull(range, nullptr, 10) : 0;
@@ -839,6 +881,7 @@ bool draw(const State &s, int needed) {
 }
 
 void transfer(const State &s, std::uint64_t dir) {
+    if (snapshot::enabled()) snapshot::transfer_line(s, dir);
     if (!traced(g_frame)) [[likely]] return;
     flush();
     const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
@@ -851,6 +894,205 @@ void transfer(const State &s, std::uint64_t dir) {
 
 }
 
+// PS2_SNAPSHOT=1: the last complete frame of draws, for the F9 report (quick_keys.inc). The ring is fed by the thread that draws and is
+// read by the emulation thread only after gs::flush_and_wait(). A frame is complete when the next vertical blank starts it. Every
+// primitive gets a line of its own, so a triangle strip lists every triangle (the PS2_TRACE_DRAWS line joins runs of equal registers
+// and keeps only the first primitive's vertices). With the variable unset, enabled() is false and the ring is never touched.
+namespace snapshot {
+
+namespace {
+
+std::mutex g_lock;
+std::string g_pending, g_last;
+std::uint64_t g_line_frame = 0, g_last_frame = 0;
+std::uint64_t g_pending_prims = 0, g_last_prims = 0;
+bool g_truncated = false, g_last_truncated = false;
+constexpr std::size_t kMaxBytes = 64u << 20;  // a frame's lines; beyond this the ring says so instead of growing without a bound
+
+void append(const std::string &line) {
+    std::lock_guard<std::mutex> hold(g_lock);
+    if (g_pending.size() + line.size() > kMaxBytes) {
+        g_truncated = true;
+        return;
+    }
+    g_pending += line;
+}
+
+}  // namespace
+
+bool enabled() {
+    static const bool on = [] {
+        const char *value = std::getenv("PS2_SNAPSHOT");
+        return value && *value && std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+void frame_start(std::uint64_t frame) {
+    if (!enabled()) return;
+    std::lock_guard<std::mutex> hold(g_lock);
+    if (!g_pending.empty()) {
+        g_last = std::move(g_pending);
+        g_last_frame = g_line_frame;
+        g_last_prims = g_pending_prims;
+        g_last_truncated = g_truncated;
+        g_pending.clear();
+    }
+    g_line_frame = frame;
+    g_pending_prims = 0;
+    g_truncated = false;
+}
+
+void primitive(const State &s, int needed) {
+    if (!enabled()) return;
+    std::uint64_t attr = s.prim;
+    if (!(s.prmodecont & 1u)) attr = (s.prim & 7u) | (s.prmode & ~7ull);
+    const Context &c = s.ctx[(attr >> 9) & 1u];
+    const int ofx = static_cast<int>(c.xyoffset & 0xFFFFu), ofy = static_cast<int>((c.xyoffset >> 32) & 0xFFFFu);
+    int x0 = 1 << 30, y0 = 1 << 30, x1 = -(1 << 30), y1 = -(1 << 30);
+    for (int i = 0; i < needed; ++i) {
+        const int x = (static_cast<int>(s.queue[i].x) - ofx) >> 4, y = (static_cast<int>(s.queue[i].y) - ofy) >> 4;
+        x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+    }
+    std::uint64_t number = 0;
+    {
+        std::lock_guard<std::mutex> hold(g_lock);
+        number = g_pending_prims++;
+    }
+    char head[192];
+    std::snprintf(head, sizeof head, "[gs-draw] f%llu #%llu n%d box %d,%d-%d,%d | ", static_cast<unsigned long long>(trace::g_frame), static_cast<unsigned long long>(number),
+                  needed, x0, y0, x1, y1);
+    std::string line = head;
+    line += trace::registers(s, attr);
+    char tail[96];
+    std::snprintf(tail, sizeof tail, "| ofs %.4g,%.4g | path %d | vu1pc %X |", ofx / 16.0, ofy / 16.0, trace::g_path, ps2::vu::g_trace_vu1_pc);
+    line += tail;
+    for (int i = 0; i < needed; ++i) {
+        const Vertex &v = s.queue[i];
+        char text[192];
+        std::snprintf(text, sizeof text, " v%d %.4g,%.4g z %X rgba %02X%02X%02X%02X stq %.4g,%.4g,%.4g uv %.4g,%.4g", i,
+                      (static_cast<int>(v.x) - ofx) / 16.0, (static_cast<int>(v.y) - ofy) / 16.0, v.z, v.r, v.g, v.b, v.a, v.s, v.t, v.q,
+                      v.u / 16.0, v.v / 16.0);
+        line += text;
+    }
+    line += "\n";
+    append(line);
+}
+
+void offset_line(std::uint64_t frame, int ctx, int path, std::uint64_t value) {
+    if (!enabled()) return;
+    std::uint64_t number;
+    {
+        std::lock_guard<std::mutex> hold(g_lock);
+        number = g_pending_prims;
+    }
+    char line[160];
+    std::snprintf(line, sizeof line, "[gs-ofs] f%llu after #%llu ctx%d path %d ofs %.4g,%.4g\n", static_cast<unsigned long long>(frame),
+                  static_cast<unsigned long long>(number), ctx, path, static_cast<double>(value & 0xFFFFu) / 16.0,
+                  static_cast<double>((value >> 32) & 0xFFFFu) / 16.0);
+    append(line);
+}
+
+void transfer_line(const State &s, std::uint64_t dir) {
+    if (!enabled()) return;
+    std::uint64_t number;
+    {
+        std::lock_guard<std::mutex> hold(g_lock);
+        number = g_pending_prims;
+    }
+    const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    const std::uint64_t b = s.bitbltbuf;
+    char line[320];
+    std::snprintf(line, sizeof line,
+                  "[gs-xfer] f%llu after #%llu dir %llu | src bp %llX bw %llu psm %02llX at %llu,%llu | dst bp %llX bw %llu psm %02llX at %llu,%llu | %llux%llu\n",
+                  u(trace::g_frame), u(number), u(dir & 3u), u(b & 0x3FFFu), u((b >> 16) & 0x3Fu), u((b >> 24) & 0x3Fu), u(s.trxpos & 0x7FFu),
+                  u((s.trxpos >> 16) & 0x7FFu), u((b >> 32) & 0x3FFFu), u((b >> 48) & 0x3Fu), u((b >> 56) & 0x3Fu), u((s.trxpos >> 32) & 0x7FFu),
+                  u((s.trxpos >> 48) & 0x7FFu), u(s.trxreg & 0xFFFu), u((s.trxreg >> 32) & 0xFFFu));
+    append(line);
+}
+
+void take(Draws &out) {
+    std::lock_guard<std::mutex> hold(g_lock);
+    out.text = g_last;
+    out.frame = g_last_frame;
+    out.primitives = g_last_prims;
+    out.truncated = g_last_truncated;
+}
+
+std::string registers() {
+    const State &s = g_state;
+    char head[640];
+    std::snprintf(head, sizeof head,
+                  "[gs] privileged\n"
+                  "PMODE    %016llX\nSMODE1   %016llX\nSMODE2   %016llX\nSRFSH    %016llX\n"
+                  "SYNCH1   %016llX\nSYNCH2   %016llX\nSYNCV    %016llX\n"
+                  "DISPFB1  %016llX\nDISPLAY1 %016llX\nDISPFB2  %016llX\nDISPLAY2 %016llX\n"
+                  "EXTBUF   %016llX\nEXTDATA  %016llX\nEXTWRITE %016llX\nBGCOLOR  %016llX\n"
+                  "CSR      %016llX\nIMR      %016llX\nBUSDIR   %016llX\nSIGLBLID %016llX\n"
+                  "FINISH_PENDING %u\nFINISH_QUEUED %u\nODD_FIELD %u\nPRIMITIVES %llu\n",
+                  static_cast<unsigned long long>(g_pmode), static_cast<unsigned long long>(g_smode1), static_cast<unsigned long long>(g_smode2),
+                  static_cast<unsigned long long>(g_srfsh), static_cast<unsigned long long>(g_synch1), static_cast<unsigned long long>(g_synch2),
+                  static_cast<unsigned long long>(g_syncv), static_cast<unsigned long long>(g_dispfb[0]), static_cast<unsigned long long>(g_display[0]),
+                  static_cast<unsigned long long>(g_dispfb[1]), static_cast<unsigned long long>(g_display[1]), static_cast<unsigned long long>(g_extbuf),
+                  static_cast<unsigned long long>(g_extdata), static_cast<unsigned long long>(g_extwrite), static_cast<unsigned long long>(g_bgcolor),
+                  static_cast<unsigned long long>(g_csr), static_cast<unsigned long long>(g_imr), static_cast<unsigned long long>(g_busdir),
+                  static_cast<unsigned long long>(g_siglblid), g_finish_pending, g_finish_queued, static_cast<unsigned>(g_odd_field),
+                  static_cast<unsigned long long>(g_primitives));
+    std::string out = head;
+    const auto field = [&out](const char *name, std::uint64_t value) {
+        char line[48];
+        std::snprintf(line, sizeof line, "%s %016llX\n", name, static_cast<unsigned long long>(value));
+        out += line;
+    };
+    field("PRIM", s.prim);
+    field("PRMODE", s.prmode);
+    field("PRMODECONT", s.prmodecont);
+    field("RGBAQ", s.rgbaq);
+    field("ST", s.st);
+    field("UV", s.uv);
+    field("FOG", s.fog);
+    field("TEXCLUT", s.texclut);
+    field("SCANMSK", s.scanmsk);
+    field("TEXA", s.texa);
+    field("FOGCOL", s.fogcol);
+    field("DIMX", s.dimx);
+    field("DTHE", s.dthe);
+    field("COLCLAMP", s.colclamp);
+    field("PABE", s.pabe);
+    field("BITBLTBUF", s.bitbltbuf);
+    field("TRXPOS", s.trxpos);
+    field("TRXREG", s.trxreg);
+    field("TRXDIR", s.trxdir);
+    for (int i = 0; i < 2; ++i) {
+        const Context &c = s.ctx[i];
+        char tag[24];
+        std::snprintf(tag, sizeof tag, "CTX%d.", i);
+        const std::string p = tag;
+        field((p + "FRAME").c_str(), c.frame);
+        field((p + "ZBUF").c_str(), c.zbuf);
+        field((p + "TEST").c_str(), c.test);
+        field((p + "ALPHA").c_str(), c.alpha);
+        field((p + "TEX0").c_str(), c.tex0);
+        field((p + "TEX1").c_str(), c.tex1);
+        field((p + "TEX2").c_str(), c.tex2);
+        field((p + "CLAMP").c_str(), c.clamp);
+        field((p + "XYOFFSET").c_str(), c.xyoffset);
+        field((p + "SCISSOR").c_str(), c.scissor);
+        field((p + "MIPTBP1").c_str(), c.miptbp1);
+        field((p + "MIPTBP2").c_str(), c.miptbp2);
+        field((p + "FBA").c_str(), c.fba);
+    }
+    out += "CLUT 512 entries (index value)\n";
+    for (int i = 0; i < 512; ++i) {
+        char line[32];
+        std::snprintf(line, sizeof line, "%03X %08X\n", i, s.clut[i]);
+        out += line;
+    }
+    return out;
+}
+
+}  // namespace snapshot
+
 // Inlined into the PACKED run (write_packed_run): as a call of its own it cost the ship about 0.15 ms of the drawing thread a frame.
 [[gnu::always_inline]] static inline void kick(bool draw) {
     State &s = g_state;
@@ -858,7 +1100,12 @@ void transfer(const State &s, std::uint64_t dir) {
     const int needed = prim == 0 ? 1 : (prim == 1 || prim == 2 || prim == 6) ? 2 : prim == 7 ? 1 : 3;
     if (s.count < needed) return;
     if (draw) {
-        if (!trace::any() || trace::draw(s, needed)) {
+        if (g_seam_gpu_capture) {
+            // The native packet still walks the GS state machine (state, CLUT, path alignment), but the painter must not rasterize it:
+            // the WebGPU pipeline draws the batch after the packet, with this state.
+            g_seam_gpu_state = s;
+            ++g_seam_gpu_draws;
+        } else if (!trace::any() || trace::draw(s, needed)) {
             if (cpu_raster()) raster::draw(s, s.queue, needed);
 #ifdef PS2_GPU
             if (gpu_on()) gpu::draw(s, s.queue, needed);
@@ -957,7 +1204,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
     }
     case 0x18: case 0x19:
         s.ctx[reg - 0x18].xyoffset = value;
-        if (trace::any()) [[unlikely]] trace::offset_set(static_cast<int>(reg - 0x18), value);
+        if (trace::any() || snapshot::enabled()) [[unlikely]] trace::offset_set(static_cast<int>(reg - 0x18), value);
         break;
     case 0x1A: s.prmodecont = value; break;
     case 0x1B: s.prmode = value; break;
@@ -1917,6 +2164,68 @@ bool present(const DisplayRegs &r) {
 #endif
 }
 
+static void fill_edge_void(std::vector<std::uint32_t> &rgba, std::uint32_t w, std::uint32_t h) {
+    if (w < 16 || h < 16 || rgba.size() < static_cast<std::size_t>(w) * h) return;
+    const auto black = [](std::uint32_t c) { return (c & 0x00FFFFFFu) == 0; };
+    const std::size_t n = static_cast<std::size_t>(w) * h;
+    // A frame with some 3D content has a good part of it non-black; a fully black frame (or a loading
+    // screen that is only a logo) is left alone. The centre is not used: a night race can be dark there.
+    std::size_t lit = 0;
+    for (std::uint32_t i = 0; i < n; ++i)
+        if (!black(rgba[i])) ++lit;
+    if (lit * 20 < n) return;
+    // The colour of the level background (top-right corner), not the stage wall: the void is the
+    // 2F40/city backdrop the game does not draw, so it must read as backdrop, not as extended wood.
+    std::uint64_t sr = 0, sg = 0, sb = 0;
+    std::size_t sn = 0;
+    for (std::uint32_t y = 0; y < h / 4; ++y)
+        for (std::uint32_t x = 3 * w / 4; x < w; ++x) {
+            const std::uint32_t c = rgba[static_cast<std::size_t>(y) * w + x];
+            if (black(c)) continue;
+            sr += c & 0xFFu;
+            sg += (c >> 8) & 0xFFu;
+            sb += (c >> 16) & 0xFFu;
+            ++sn;
+        }
+    if (!sn) return;
+    const std::uint32_t sky = 0xFF000000u | static_cast<std::uint32_t>(sr / sn) | (static_cast<std::uint32_t>(sg / sn) << 8) |
+                              (static_cast<std::uint32_t>(sb / sn) << 16);
+
+    std::vector<std::uint8_t> edge_black(n, 0);
+    std::deque<std::uint32_t> q;
+    const auto push = [&](std::uint32_t i) {
+        if (!edge_black[i] && black(rgba[i])) {
+            edge_black[i] = 1;
+            q.push_back(i);
+        }
+    };
+    for (std::uint32_t x = 0; x < w; ++x) {
+        push(x);
+        push(static_cast<std::uint32_t>(h - 1) * w + x);
+    }
+    for (std::uint32_t y = 1; y + 1 < h; ++y) {
+        push(y * w);
+        push(y * w + w - 1);
+    }
+    while (!q.empty()) {
+        const std::uint32_t i = q.front();
+        q.pop_front();
+        const std::uint32_t x = i % w, y = i / w;
+        if (x > 0) push(i - 1);
+        if (x + 1 < w) push(i + 1);
+        if (y > 0) push(i - w);
+        if (y + 1 < h) push(i + w);
+    }
+    std::size_t filled = 0;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        if (!edge_black[i]) continue;
+        rgba[i] = (rgba[i] & 0xFF000000u) | (sky & 0x00FFFFFFu);
+        ++filled;
+    }
+    if (filled > n / 200)
+        std::fprintf(stderr, "[bgfill] filled %zu black edge pixels with %08X (%ux%u)\n", filled, sky, w, h);
+}
+
 bool display(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return display(display_regs(), rgba, width, height); }
 
 bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
@@ -1935,7 +2244,11 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
 #ifdef PS2_GPU
     if (gpu_on()) {
         const gpu::DisplaySource src{fbp * 32, fbw, psm, dbx, dby, width, height, halved, display_overlay(r.pmode, r.smode2, r.dispfb[0], r.display[0], r.display[1])};
-        if (!cpu_raster()) return gpu::display(src, rgba, width, height);
+        if (!cpu_raster()) {
+            if (!gpu::display(src, rgba, width, height)) return false;
+            fill_edge_void(rgba, width, height);
+            return true;
+        }
         static const bool compare = std::getenv("PS2_GS_COMPARE") != nullptr;
         std::uint32_t gw = 0, gh = 0;
         if (compare) g_gpu_frame.clear(), gpu::display(src, g_gpu_frame, gw, gh);
@@ -1949,6 +2262,7 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
                 c = ((c & 0x1Fu) << 3) | ((c & 0x3E0u) << 6) | ((c & 0x7C00u) << 9) | 0xFF000000u;
             rgba[static_cast<std::size_t>(y) * width + x] = c | 0xFF000000u;
         }
+    fill_edge_void(rgba, width, height);
     if (const DisplayOverlay o = display_overlay(r.pmode, r.smode2, r.dispfb[0], r.display[0], r.display[1]); o.active) {
         const std::uint32_t ofbp = o.fbp, ofbw = o.fbw, opsm = o.psm;
         for (std::uint32_t y = 0; y < o.height; ++y) {

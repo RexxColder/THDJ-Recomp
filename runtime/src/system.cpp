@@ -1,5 +1,6 @@
 #include "dmac.hpp"
 #include "gs/gif.hpp"
+#include "seam_mesh.hpp"
 #include "vif.hpp"
 #include "vu_micro.hpp"
 #include "gs/gs.hpp"
@@ -211,6 +212,10 @@ void apply_presses() {
 std::mutex g_pad_lock;
 PadSample g_pad_in[2];
 unsigned g_pad_dirty = 0;  // ports whose state the host changed since the last frame
+// Buttons that went down since the last frame boundary. A tap that starts and ends between two frames (or during a long frame)
+// leaves g_pad_in at 0; this mask keeps it for exactly one latch, so the game sees it once. Cleared when the host blocks the port
+// (quick menu, lost focus) so a menu cannot get a press that was no longer held.
+std::uint16_t g_pad_seen[2] = {};
 
 void pad_init() {
     static const bool once = [] {
@@ -228,8 +233,19 @@ void latch_pads() {
         pad_init();
         pads[0] = g_pad_in[0];
         pads[1] = g_pad_in[1];
+        const std::uint16_t seen0 = g_pad_seen[0], seen1 = g_pad_seen[1];
+        g_pad_seen[0] = g_pad_seen[1] = 0;
+        pads[0].buttons |= seen0;
+        pads[1].buttons |= seen1;
         apply = g_pad_dirty;
         g_pad_dirty = 0;
+        for (int p = 0; p < 2; ++p) {
+            if (pads[p].buttons == g_pad_in[p].buttons) continue;
+            // The one-frame queue added a press the host no longer holds: give it to the game now and mark the port dirty again,
+            // so the next frame sends the release. A held button is equal to g_pad_in and takes the ordinary path.
+            apply |= 1u << p;
+            g_pad_dirty |= 1u << p;
+        }
     }
     quick::pads_hook(pads, apply);
     for (int p = 0; p < 2; ++p) {
@@ -553,7 +569,7 @@ std::uint32_t video_scale() { return g_video_scale.load(std::memory_order_relaxe
 namespace {
 
 constexpr char kStateMagic[8] = {'P', 'S', '2', 'S', 'T', 'A', 'T', 'E'};
-constexpr std::uint32_t kStateVersion = 11;
+constexpr std::uint32_t kStateVersion = 12;
 
 std::function<void()> event_action(int id, std::uint64_t at) {
     if (id == hw::kEventVblank) return vblank;
@@ -625,6 +641,7 @@ void machine_state(state::Stream &s) {
     // 9 adds the count of GS FINISH events that wait until the game has cleared CSR.FINISH;
     // 10 adds the picture pace's last picture and a hold that is due (kernel.cpp, ps2/pace.hpp).
     // 11 preserves a VU0 program waiting for a VI write from the EE.
+    // 12 adds the EE kernel's disabled interrupt-handler ids and its 128-byte OSD config 2 block.
     if (version != kStateVersion && !(s.loading() && (version >= 4 && version < kStateVersion))) throw std::runtime_error("state file from another version");
     s.set_version(version);
     s.tag("ee");
@@ -670,6 +687,17 @@ bool save_state(const std::string &path) {
         // temp file + rename: a crash, a kill or a full disk during the write keeps the state that was there before
         std::string why;
         if (!os::replace_file(path, w.out.data(), w.out.size(), &why)) throw std::runtime_error(why);
+        // The card is not part of the state. Keep a copy beside it, as a quick save does, so --load-state and a replay
+        // can tell whether the card in use is the one the state was made with. Only when it is not in the middle of a
+        // save: a half-written card copy would be worse than none.
+        std::vector<std::uint8_t> card;
+        if (memory_card_busy()) {
+            std::fprintf(stderr, "[state] the memory card is being written; the state has no card copy\n");
+        } else if (memory_card_image(card, true)) {
+            std::string card_why;
+            if (!os::replace_file(path + ".ps2", card.data(), card.size(), &card_why))
+                std::fprintf(stderr, "[state] the memory card copy was not written: %s\n", card_why.c_str());
+        }
         std::fprintf(stderr, "[state] saved frame %llu to %s (%zu KB)\n", static_cast<unsigned long long>(g_frames), path.c_str(), w.out.size() >> 10);
         return true;
     } catch (const std::exception &e) {
@@ -1285,6 +1313,7 @@ int run() {
     dmac::stats();
     gif::stats();
     vif::stats();
+    seam::mesh::report();
     if (const std::uint64_t skipped = hw::spin_skipped_cycles())
         std::fprintf(stderr, "[spin] %llu cycles of waiting loops skipped (%.1f %% of the time since this run started)\n", static_cast<unsigned long long>(skipped),
                      100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(now() - started_at, 1)));
@@ -1506,6 +1535,7 @@ void set_pad_buttons(std::uint16_t pressed, int pad) {
     if (pad < 0 || pad > 1) return;
     std::lock_guard<std::mutex> hold(g_pad_lock);
     pad_init();
+    g_pad_seen[pad] |= pressed;
     if (g_pad_in[pad].buttons != pressed) g_pad_dirty |= 1u << pad;
     g_pad_in[pad].buttons = pressed;
 }
@@ -1530,6 +1560,11 @@ void set_pad_connected(int pad, bool connected) {
     pad_init();
     if (g_pad_in[pad].connected != connected) g_pad_dirty |= 1u << pad;
     g_pad_in[pad].connected = connected;
+}
+void clear_pad_presses(int pad) {
+    if (pad < 0 || pad > 1) return;
+    std::lock_guard<std::mutex> hold(g_pad_lock);
+    g_pad_seen[pad] = 0;
 }
 // For tests without a running emulation (host/pad_test.cpp): take over the host's pad state now, as the next frame boundary would.
 void latch_pads_now() { latch_pads(); }

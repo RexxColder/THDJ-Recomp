@@ -79,6 +79,8 @@ void dump();
 // The F9 report's thread list, the same words as the end-of-run list. Only on the emulation thread.
 std::string thread_summary();  // one plain line
 std::string thread_report();   // one line per started thread
+// PS2_SNAPSHOT=1 (F9): every started IOP thread with its registers in hex. Emulation thread only.
+std::string thread_hex_report();
 
 std::int32_t load_module(const std::string &path, const std::string &args, std::function<void(int, int)> done = {});
 std::int32_t load_module_buffer(const std::vector<std::uint8_t> &data, const std::string &path, const std::string &args,

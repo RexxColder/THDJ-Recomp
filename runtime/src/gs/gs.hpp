@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace ps2::state {
@@ -47,7 +48,30 @@ extern State g_state;
 extern std::uint32_t g_setup_generation;
 std::uint8_t *memory();
 
+// PS2_SNAPSHOT=1: a ring of the last complete frame's draws, for the F9 report. Off by default and then every function here is a
+// branch on a cached flag (no per-shape formatting). The lines are kept by the thread that draws; take() is called by the emulation
+// thread after gs::flush_and_wait(), so it sees the frame settled.
+namespace snapshot {
+struct Draws {
+    std::string text;
+    std::uint64_t frame = 0;
+    std::uint64_t primitives = 0;
+    bool truncated = false;
+};
+bool enabled();
+void frame_start(std::uint64_t frame);
+void primitive(const State &s, int needed);
+void offset_line(std::uint64_t frame, int ctx, int path, std::uint64_t value);
+void transfer_line(const State &s, std::uint64_t dir);
+void take(Draws &out);
+std::string registers();
+}
+
 void init();
+// Seam WebGPU (PS2_SEAMGPU): parse a validated native packet with the GS state machine, but let the new WebGPU pipeline draw it.
+// begin() suppresses the painter's draws; end() gives the state of the last captured draw (false when the packet drew nothing).
+void seam_gpu_capture_begin();
+bool seam_gpu_capture_end(State &out);
 void state(ps2::state::Stream &s);
 void reset();
 void write(std::uint32_t reg, std::uint64_t value);

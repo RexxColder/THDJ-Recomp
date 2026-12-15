@@ -52,6 +52,7 @@
 #include "ps2/os.hpp"
 #include "../gs.hpp"
 #include "hwcache.hpp"
+#include "texpack.hpp"
 
 #include <webgpu/wgpu.h>
 
@@ -819,6 +820,8 @@ Stamp stamp_of(const std::uint32_t *r) {
 std::uint32_t g_live_scale = 1;
 std::uint32_t g_sharp_2d = 1;
 bool g_edge_clamp = true;
+std::uint32_t g_bilinear = 1;
+bool g_force_bilinear = false;
 
 void read_scale_switches(std::uint32_t scale) {
     g_live_scale = scale;
@@ -826,6 +829,9 @@ void read_scale_switches(std::uint32_t scale) {
     if (const char *sharp = std::getenv("PS2_SHARP_2D"))
         g_sharp_2d = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(sharp)), 0u, 2u);
     g_edge_clamp = os::env("PS2_SCALE_EDGES") != "0";
+    g_bilinear = os::env("PS2_BILINEAR") != "0";
+    const std::string force_bilinear = os::env("PS2_FORCE_BILINEAR");
+    g_force_bilinear = !force_bilinear.empty() && force_bilinear != "0";
 }
 
 bool stamp_scalar(const Stamp &t, std::uint32_t zt, std::uint32_t serial, int ox = 0, int oy = 0, std::size_t stride = 2048u) {
@@ -2510,7 +2516,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     ds.format = WGPUTextureFormat_Depth32Float;
     ds.depthWriteEnabled = (depth_only ? true : alpha_only ? false : (l.zwrite && !l.two_pass)) ? WGPUOptionalBool_True : WGPUOptionalBool_False;
     ds.depthCompare = l.ztest == 0 ? WGPUCompareFunction_Always : l.ztest == 1 ? WGPUCompareFunction_GreaterEqual : WGPUCompareFunction_Greater;
-    WGPUConstantEntry k[11];
+    WGPUConstantEntry k[13];
     for (auto &e : k) e = WGPU_CONSTANT_ENTRY_INIT;
     k[0].key = sv("DEPTH_ONLY");
     k[0].value = depth_only ? 1.0 : 0.0;
@@ -2536,19 +2542,23 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     k[7].key = sv("RND");
     k[7].value = static_cast<double>(shifted && l.op == 2 ? -g_round : g_round);  // reverse subtract must raise Cs to lower the result
     const std::uint32_t sc = std::max<std::uint32_t>(1u, c.scale);
-    k[8].key = sv("SCALE");
-    k[8].value = static_cast<double>(sc);
-    k[9].key = sv("SHARP");
-    k[9].value = static_cast<double>(g_sharp_2d);
-    k[10].key = sv("EDGE_CLAMP");
-    k[10].value = g_edge_clamp ? 1.0 : 0.0;
+    k[8].key = sv("BILINEAR");
+    k[8].value = g_bilinear ? 1.0 : 0.0;
+    k[9].key = sv("FORCE_BILINEAR");
+    k[9].value = g_force_bilinear ? 1.0 : 0.0;
+    k[10].key = sv("SCALE");
+    k[10].value = static_cast<double>(sc);
+    k[11].key = sv("SHARP");
+    k[11].value = static_cast<double>(g_sharp_2d);
+    k[12].key = sv("EDGE_CLAMP");
+    k[12].value = g_edge_clamp ? 1.0 : 0.0;
     WGPUConstantEntry vk = WGPU_CONSTANT_ENTRY_INIT;
     vk.key = sv("SCALE");
     vk.value = static_cast<double>(sc);
     WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
     fs.module = g_gpu.render_module;
     fs.entryPoint = sv(sc > 1u ? (dual ? "fs_dual_scaled" : "fs_scaled") : (dual ? "fs_dual" : "fs"));
-    fs.constantCount = sc > 1u ? std::size(k) : 8;
+    fs.constantCount = sc > 1u ? std::size(k) : 10;
     fs.constants = k;
     fs.targetCount = 1;
     fs.targets = &ct;
@@ -4654,6 +4664,13 @@ void live_position(std::uint32_t commands) { live::LV.at = commands; }
 int live_route(const std::uint32_t *s) {
     using namespace live;
     if (!LV.on) return 0;
+    // A texture pack replaces what the painter samples (texpack.cpp), and the card has its own decode of
+    // graphics memory: while a pack is active every textured shape stays on the painter, so a replacement
+    // is seen whole. Untextured shapes still take the card. With no pack this is one bool test.
+    if (texpack::on() && (s[0] & 2u)) {
+        ++LV.st.refused["texture pack: the painter samples the replacement"];
+        return 0;
+    }
     if (!s[2] || (LV.ctx.scale == 1u && s[2] * 64 > 4096u)) return 0;
     if (LV.ctx.scale > 1u && s[2] * 64 * LV.ctx.scale > LV.max_tex_dim) {
         g_route_waits = false;

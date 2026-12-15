@@ -53,6 +53,14 @@ void call(Cpu &c, std::uint32_t target, std::uint32_t depth);
 void bad_entry(Cpu &c, std::uint32_t unit_base);
 bool preempt(Cpu &c);
 
+// A translated loop that polls a word of main memory (libgraph's wait for the GS packet queue at 0x4E6038):
+// block the running guest thread while the word is not zero instead of spinning on the emulation thread.
+// Returns true when it blocked: the caller returns from its unit with c.pc = resume_pc | kUnwind, and the
+// thread resumes at resume_pc when a handler (service) or a refresh sees the word at zero.
+namespace kernel {
+bool wait_guest_word(Cpu &c, std::uint32_t address, std::uint32_t resume_pc);
+}
+
 void syscall(Cpu &c, std::uint32_t pc);
 void breakpoint(Cpu &c, std::uint32_t pc);
 void trap(Cpu &c, std::uint32_t pc);

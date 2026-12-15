@@ -2,6 +2,7 @@
 #include "hwdraw.hpp"
 #include "overlay.hpp"
 #include "setup.hpp"
+#include "texpack.hpp"
 #include "tiles.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
@@ -109,6 +110,8 @@ std::uint32_t g_picture_epoch = 0;  // counts what changes the picture without t
 bool g_have_previous = false;
 std::uint32_t g_scale = 1, g_copy_words = 1u << 20, g_field_words = 1u << 19;
 std::uint32_t g_sharp_2d = 1;
+std::uint32_t g_bilinear = 1;    // PS2_BILINEAR=0: point-sample every texture (BT3-Recomp's Bilinear toggle)
+bool g_force_bilinear = false;   // PS2_FORCE_BILINEAR=1: force bilinear on textures the GS samples point
 bool g_scale_edges = true;  // PS2_SCALE_EDGES=0: upscaled 2D pieces drawn as triangles may read past their texels (EDGE_CLAMP in gs.wgsl)
 
 std::uint32_t field_base(std::uint32_t field) { return g_copy_words + (field & 1u) * g_field_words; }
@@ -2087,6 +2090,19 @@ void init_tex_overrides() {
         std::fprintf(stderr, "[gpu] texture dump enabled: writing drawn textures to %s (%zu already indexed)\n", os::utf8(dump_p).c_str(), g_dumped_tex_keys.size());
     }
 
+    // PCSX2-format texture packs (PS2_TEXPACK): index them and keep the 1x shadow of graphics memory
+    // they are hashed from. That is the same shadow the dump and the content-keyed overrides use, so
+    // the pack needs no textures_index.tsv and both features can be on at once. With no pack this is
+    // one bool test per setup and nothing is kept.
+    texpack::init();
+    if (texpack::on()) {
+        if (g_state_vram_1x.size() < kMemorySize) g_state_vram_1x.assign(kMemorySize, 0);
+        if (g_dump_clut.size() < kClutSlots) g_dump_clut.assign(kClutSlots, {});
+        g_tex_overrides_enabled = true;
+        std::fprintf(stderr, "[texpack] %zu entries from %s; texture packs ON (PS2_TEXPACK_OFF=1 turns them off)\n", texpack::count(),
+                     texpack::root().c_str());
+    }
+
     std::string opt = os::env("PS2_TEX_OVERRIDES");
     const std::string opt_dir = os::env("PS2_TEX_OVERRIDE_DIR");
     if (!opt_dir.empty() && opt_dir != "0") opt = opt_dir;
@@ -2592,6 +2608,8 @@ void dump_drawn_texture(const std::uint32_t *w, std::uint32_t base_w, std::uint3
     }
 }
 
+void pack_area_reset();  // texpack: the transient decoded area starts over (defined below)
+
 // Called during plan_decodes: never calls stat(); reads only in-memory flags updated at upload time and every 120 frames at frame end.
 std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
     if (!g_tex_overrides_enabled) return 0xFFFFFFFFu;
@@ -2631,8 +2649,7 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
 
     const auto word_count = static_cast<std::uint32_t>(words.size());
     if (g_override_used + word_count > kDecodedOverrideWords) {
-        g_override_used = 0;
-        for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
+        pack_area_reset();
         if (word_count > kDecodedOverrideWords) return 0xFFFFFFFFu;
     }
     const std::uint32_t dec_offset = kCachedWords + kDecodedWords + g_override_used;
@@ -2643,6 +2660,170 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
     std::fprintf(stderr, "[gpu] loaded live %ux .png texture override: %s (%ux%u)\n", 1u << hd_shift, e.active_path.c_str(), png_w, png_h);
     return e.cached_dec;
 }
+
+// ---- PCSX2 texture packs (texpack.cpp) -----------------------------------------------------------------------------------
+// The pack's own lookup, beside the content-keyed override above and using the same transient part
+// of the decoded buffer (kCachedWords + kDecodedWords .. + kDecodedOverrideWords). The identity is
+// PCSX2's TEX0Hash/CLUTHash pair, computed from the 1x shadow of graphics memory and the palette
+// slot the setup draws with. A pack hit replaces the painter's decode of the VRAM bytes with the
+// pack image; 2x/4x/8x images ride the same `dec` word's hd_shift the live overrides use.
+std::uint32_t g_pack_gen = 1;                 // bumped whenever the override area starts over
+std::uint32_t g_pack_log_hits = 0;
+std::uint32_t g_pack_box_logs = 0;
+std::string g_pack_last;
+std::uint64_t g_pack_hits = 0, g_pack_misses = 0, g_pack_decoded = 0, g_pack_bytes = 0, g_pack_ids = 0;
+
+struct PackDec {
+    std::uint32_t gen = 0, dec = 0xFFFFFFFFu, w = 0, h = 0, hd = 0;
+};
+std::unordered_map<std::string, PackDec> g_pack_dec;  // pack file -> where its words live now
+
+struct PackMemo {
+    std::uint64_t tex_id = 0, pal_id = 0;
+    bool has = false;
+    std::string path, name;
+};
+std::unordered_map<std::uint64_t, PackMemo> g_pack_memo;  // setup key -> answer for this memory and palette
+
+void pack_area_reset() {  // the transient area starts over: neither pack decodes nor content-keyed overrides are valid any more
+    ++g_pack_gen;
+    g_pack_dec.clear();
+    g_override_used = 0;
+    for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
+}
+
+bool texpack_stat_on() {
+    static const bool on = [] {
+        const std::string v = os::env("PS2_TEXPACK_STAT");
+        return !v.empty() && v != "0";
+    }();
+    return on;
+}
+
+// Called during plan_decodes, like resolve_tex_override. Returns the `dec` word or 0xFFFFFFFFu.
+std::uint32_t resolve_tex_pack(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
+    g_pack_last.clear();
+    if (!texpack::on()) return 0xFFFFFFFFu;
+    const std::uint32_t psm = w[14];
+    if (psm != PSMT8 && psm != PSMT4) return 0xFFFFFFFFu;      // what identify() hashes
+    const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+    if (tw > 10 || th > 10) return 0xFFFFFFFFu;
+    if (g_state_vram_1x.size() < kMemorySize || g_swizzle.empty() || g_dump_clut.size() < kClutSlots) return 0xFFFFFFFFu;
+    flush_pending_vram_copies();                                 // the shadow must hold every upload queued before this batch
+    const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) {
+        return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size));
+    };
+    if (!inside((w[7] >> 24) & 3u, w[18], tw) || !inside((w[7] >> 26) & 3u, w[19], th)) return 0xFFFFFFFFu;
+    if (rendered(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(base_w) - 1, static_cast<int>(base_h) - 1))) return 0xFFFFFFFFu;
+    // The memo's change detector is the decode cache's per-block identity; with PS2_DECODE_CACHE=0 that
+    // bookkeeping is off, so identify every time then (correct, just slower).
+    const bool cacheable = g_dec_on;
+    std::uint64_t tex_id = 0;
+    if (cacheable && !texture_id(w, tex_id)) return 0xFFFFFFFFu;
+    const std::uint64_t pal_id = cacheable ? palette_id(w) : 0;
+    const std::uint64_t key = mix64(mix64(mix64(w[12], w[13]), mix64(w[14], w[15])), mix64(mix64(w[16], w[17]), mix64(w[22], pal_id)));
+    if (g_pack_memo.size() > 4096) g_pack_memo.clear();
+    PackMemo &memo = g_pack_memo[key];
+    if (!cacheable || memo.tex_id != tex_id || memo.pal_id != pal_id) {
+        memo.tex_id = tex_id;
+        memo.pal_id = pal_id;
+        memo.has = false;
+        memo.path.clear();
+        memo.name.clear();
+        std::uint32_t fmt[5];
+        fmt_words(w[14], w[12], w[13], fmt);
+        texpack::Ident id;
+        const std::uint32_t *slot = g_dump_clut[w[22] % kClutSlots].data();
+        if (texpack::identify(w, fmt, g_swizzle.data(), g_state_vram_1x.data(), slot, id)) {
+            ++g_pack_ids;
+            memo.name = texpack::name(id);
+            const std::string *path = texpack::find(id);
+            if (path) {
+                memo.has = true;
+                memo.path = *path;
+            } else {
+                ++g_pack_misses;
+                if (g_pack_log_hits < 400) {
+                    ++g_pack_log_hits;
+                    texpack::log_line("[texpack] MISS %s psm=%02x %ux%u slot=%u\n", texpack::name(id).c_str(), psm, base_w, base_h,
+                                      w[22] % kClutSlots);
+                }
+            }
+        }
+    }
+    g_pack_last = memo.name;
+    if (!memo.has) return 0xFFFFFFFFu;
+    auto it = g_pack_dec.find(memo.path);
+    if (it != g_pack_dec.end() && it->second.gen == g_pack_gen && it->second.dec != 0xFFFFFFFFu) {
+        ++g_pack_hits;
+        return it->second.dec;
+    }
+    std::vector<std::uint32_t> words;
+    std::uint32_t iw = 0, ih = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!texpack::decode(memo.path, words, iw, ih) || words.empty()) {
+        memo.has = false;   // no retry every batch; a touched file is re-decoded after the memo is cleared
+        return 0xFFFFFFFFu;
+    }
+    std::uint32_t hd = 0;
+    if (iw == base_w * 2 && ih == base_h * 2) hd = 1;
+    else if (iw == base_w * 4 && ih == base_h * 4) hd = 2;
+    else if (iw == base_w * 8 && ih == base_h * 8) hd = 3;
+    else if (iw != base_w || ih != base_h) {
+        if (g_pack_log_hits < 400) {
+            ++g_pack_log_hits;
+            texpack::log_line("[texpack] size mismatch %s: file %ux%u, GS %ux%u\n", memo.path.c_str(), iw, ih, base_w, base_h);
+        }
+        memo.has = false;
+        return 0xFFFFFFFFu;
+    }
+    if (words.size() > kDecodedOverrideWords) {  // one image cannot ever fit
+        memo.has = false;
+        return 0xFFFFFFFFu;
+    }
+    if (g_override_used + static_cast<std::uint32_t>(words.size()) > kDecodedOverrideWords) pack_area_reset();
+    const std::uint32_t dec_offset = kCachedWords + kDecodedWords + g_override_used;
+    g_override_used += static_cast<std::uint32_t>(words.size());
+    wgpuQueueWriteBuffer(g_queue, g_decoded, static_cast<std::uint64_t>(dec_offset) * 4, words.data(),
+                         static_cast<std::uint64_t>(words.size()) * 4);
+    g_pack_dec[memo.path] = PackDec{g_pack_gen, dec_offset | (hd << 28), iw, ih, hd};
+    ++g_pack_hits;
+    ++g_pack_decoded;
+    g_pack_bytes += words.size() * 4ull;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    g_pack_last = memo.path;
+    texpack::log_line("[texpack] HIT %s psm=%02x %ux%u -> %ux%u%s dec=%u %.1f ms\n", memo.path.c_str(), psm, base_w, base_h, iw, ih,
+                      hd ? " (HD)" : "", dec_offset, ms);
+    return dec_offset | (hd << 28);
+}
+
+// Where a pack texture is drawn, for the A/B of one frame: PS2_TEXPACK_LOG_FRAME gates it to the
+// frame --frame-at captures (frames are numbered like --frames/--frame-at), PS2_TEXPACK_LOG alone
+// keeps the first few of the run.
+bool pack_box_wanted() {
+    static const std::uint64_t first = [] {
+        const std::string v = os::env("PS2_TEXPACK_LOG_FRAME");
+        return v.empty() ? 0ull : std::strtoull(v.c_str(), nullptr, 10);
+    }();
+    static const std::uint64_t last = [] {
+        const std::string v = os::env("PS2_TEXPACK_LOG_FRAME");
+        const std::size_t comma = v.find(',');
+        return v.empty() ? ~0ull : (comma == std::string::npos ? std::strtoull(v.c_str(), nullptr, 10)
+                                                               : std::strtoull(v.c_str() + comma + 1, nullptr, 10));
+    }();
+    if (first != 0 && (frame_count() < first || frame_count() > last)) return false;
+    return g_pack_box_logs < (first != 0 ? 20000u : 400u);
+}
+
+void texpack_stat_frame() {
+    if (!texpack::on() || !texpack_stat_on() || frame_count() % 300 != 0) return;
+    std::fprintf(stderr, "[texpack] frame %llu: %llu hit, %llu miss, %llu ids, %llu decoded (%.1f MB), %zu cached, %zu memo\n",
+                 static_cast<unsigned long long>(frame_count()), static_cast<unsigned long long>(g_pack_hits),
+                 static_cast<unsigned long long>(g_pack_misses), static_cast<unsigned long long>(g_pack_ids),
+                 static_cast<unsigned long long>(g_pack_decoded), static_cast<double>(g_pack_bytes) / 1e6, g_pack_dec.size(),
+                 g_pack_memo.size());
+}
+
 
 struct Decode {
     // offset is the destination start in g_decoded for row v0; raster indexes with w[24] = offset - (v0 << tw).
@@ -2722,7 +2903,7 @@ void plan_decodes(std::uint32_t prims) {
             out_v1 = static_cast<std::uint32_t>(rr.v1);
         }
     };
-    if (g_tex_dump_enabled || g_tex_overrides_enabled) {
+    if (g_tex_dump_enabled || g_tex_overrides_enabled || texpack::on()) {
         for (std::uint32_t i = 0; i < setups; ++i) {
             std::uint32_t *w = b.setups.data() + i * kSetupWords;
             if (!(w[0] & 2u)) continue;
@@ -2741,6 +2922,24 @@ void plan_decodes(std::uint32_t prims) {
                 if (g_tex_overrides_enabled) {
                     const std::uint32_t ov = resolve_tex_override(w, bw, bh);
                     if (ov != 0xFFFFFFFFu) w[24] = ov;
+                }
+                if (w[24] == 0xFFFFFFFFu) {  // a PCSX2 pack, when the content-keyed overrides did not take this one
+                    const std::uint32_t ov = resolve_tex_pack(w, bw, bh);
+                    if (ov != 0xFFFFFFFFu) w[24] = ov;
+                    if (pack_box_wanted() && !g_pack_last.empty()) {  // where this setup draws, for the A/B of a pack entry
+                        ++g_pack_box_logs;
+                        int x0 = 1 << 30, y0 = 1 << 30, x1 = -(1 << 30), y1 = -(1 << 30);
+                        for (std::uint32_t q = 0; q < prims; ++q) {
+                            const std::uint32_t *rec = b.prims.data() + q * kPrimWords;
+                            if (rec[0] != i) continue;
+                            x0 = std::min(x0, static_cast<int>(rec[2] & 0xFFFFu));
+                            y0 = std::min(y0, static_cast<int>(rec[2] >> 16));
+                            x1 = std::max(x1, static_cast<int>(rec[3] & 0xFFFFu));
+                            y1 = std::max(y1, static_cast<int>(rec[3] >> 16));
+                        }
+                        texpack::log_line("[texpack] box f%llu %s setup %u %d,%d-%d,%d\n",
+                                          static_cast<unsigned long long>(frame_count()), g_pack_last.c_str(), i, x0, y0, x1, y1);
+                    }
                 }
             }
         }
@@ -5175,6 +5374,10 @@ bool init(Mode m) {
     // PS2_SHARP_2D: how upscaled 2D art (text, icons, menus) is filtered, see SHARP in gs.wgsl: 0 plain bilinear, 1 sharp (the
     // default), 2 sharpest
     if (const char *sharp = std::getenv("PS2_SHARP_2D")) g_sharp_2d = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(sharp)), 0u, 2u);
+    g_bilinear = os::env("PS2_BILINEAR") != "0";
+    g_force_bilinear = !os::env("PS2_FORCE_BILINEAR").empty() && os::env("PS2_FORCE_BILINEAR") != "0";
+    if (!g_bilinear || g_force_bilinear)
+        std::fprintf(stderr, "[gpu] texture filter override: %s\n", !g_bilinear ? "point (PS2_BILINEAR=0)" : "force bilinear (PS2_FORCE_BILINEAR=1)");
     g_scale_edges = os::env("PS2_SCALE_EDGES") != "0";
     g_copy_words = (1u << 20) * g_scale * g_scale;
     if (const int tile = std::atoi(os::env("PS2_TILE").c_str()); tile == 4 || tile == 8 || tile == 16) g_tile = tile;
@@ -5304,6 +5507,8 @@ static bool compile_pipelines() {
     const bool has_mip = shader_text.empty() || shader_text.find("override HAS_MIP") != std::string::npos;
     const bool has_sharp = shader_text.empty() || shader_text.find("override SHARP") != std::string::npos;
     const bool has_edges = shader_text.empty() || shader_text.find("override EDGE_CLAMP") != std::string::npos;
+    const bool has_bilinear = shader_text.empty() || shader_text.find("override BILINEAR") != std::string::npos;
+    const bool has_force_bilinear = shader_text.empty() || shader_text.find("override FORCE_BILINEAR") != std::string::npos;
     const bool has_strips = shader_text.empty() || shader_text.find("override STRIPS") != std::string::npos;
     const bool has_split = shader_text.empty() || shader_text.find("override SPLIT") != std::string::npos;
     if (g_split && !has_split) {  // a shader from a file without SPLIT: whole tiles
@@ -5329,7 +5534,7 @@ static bool compile_pipelines() {
         cd.compute.module = module;
         cd.compute.entryPoint = view(kEntryPoints[entry]);
         // a shader loaded with PS2_GS_SHADER may lack the later constants; each is listed only when the shader declares it
-        WGPUConstantEntry constants[9];
+        WGPUConstantEntry constants[11];
         std::size_t count = 0;
         const auto set = [&](bool declared, const char *key, double value) {
             if (!declared) return;
@@ -5343,6 +5548,8 @@ static bool compile_pipelines() {
         set(has_fma, "EXPLICIT_FMA", explicit_fma ? 1.0 : 0.0);
         set(has_sharp, "SHARP", static_cast<double>(sharp));
         set(has_edges, "EDGE_CLAMP", edges ? 1.0 : 0.0);
+        set(has_bilinear, "BILINEAR", g_bilinear ? 1.0 : 0.0);
+        set(has_force_bilinear, "FORCE_BILINEAR", g_force_bilinear ? 1.0 : 0.0);
         set(has_mip, "HAS_MIP", mip ? 1.0 : 0.0);
         set(has_strips, "STRIPS", strips && !g_split ? 1.0 : 0.0);  // (the plain programs get false and TILE rows)
         set(has_split, "SPLIT", strips && g_split ? 1.0 : 0.0);       // the strip programs of split tiles (PS2_GPU_STRIPS=2)
@@ -5843,6 +6050,7 @@ void flush() {
     if (stat::g_on) stat::frame_end();
     dec_stat_frame();
     poll_tex_overrides_frame();
+    texpack_stat_frame();
     if (hwcache::g_on && hwcache::counting()) {
         if (hwcache::verify_on()) {
             static std::vector<std::uint8_t> memory(kMemorySize);
@@ -5886,6 +6094,13 @@ void wait_idle() {
     wgpuQueueOnSubmittedWorkDone(g_queue, cb);
     wait_until(done);
 }
+// Seam WebGPU (PS2_SEAMGPU): the drawing commands queued before the native batch have to be submitted first, so the batch lands in
+// the GS stream where it belongs. The new pipeline shares the graphics memory buffer and the device with the painter.
+void seam_wait() { wait_idle(); }
+void *seam_vram() { return g_vram; }
+void *seam_device() { return g_device; }
+void *seam_queue() { return g_queue; }
+
 
 // Downloads started ahead (download_async) whose bytes land in the emulation's copy of graphics memory later. Several can wait at once: a game
 // that reads two rectangles back every frame (Resident Evil Code: Veronica X reads its picture in two halves for its blur, issue #135) found
@@ -6959,4 +7174,10 @@ bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::ui
     return true;
 }
 
+// texpack.cpp's PNG reader: the same decoder the content-keyed overrides and the dump use, so a pack
+// PNG and a dumped PNG are read by exactly one piece of code.
+bool decode_png_words(const std::string &path, std::uint32_t &w, std::uint32_t &h, std::vector<std::uint32_t> &words) {
+    return decode_png_rgba_ps2(path, w, h, words);
 }
+
+}  // namespace ps2::gs::gpu

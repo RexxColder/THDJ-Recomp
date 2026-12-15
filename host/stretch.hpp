@@ -67,11 +67,11 @@ private:
 
 struct PipeConfig {
     bool stretch = true;          // false: the sound passes as it is and the device plays silence where it ran short (the old way)
-    double max_ratio = 5.0;       // slowest tempo is 1 / max_ratio; below it the queue runs dry like without stretching
-    double target_ms = 60.0;      // the amount of waiting sound (game time) the controller steers to
-    double pace_ms = 80.0;        // the emulation waits while more than this is waiting
-    double pace_stretch_ms = 120.0;  // minimum recovery headroom; a long recent gap may require more
-    double restart_ms = 50.0;     // after running dry: play again once this much is waiting
+    double max_ratio = 3.0;       // slowest tempo is 1 / max_ratio; below it the queue runs dry like without stretching
+    double target_ms = 90.0;      // the amount of waiting sound (game time) the controller steers to
+    double pace_ms = 100.0;       // the emulation waits while more than this is waiting
+    double pace_stretch_ms = 220.0;  // minimum recovery headroom; a long recent gap may require more
+    double restart_ms = 90.0;     // after running dry: play again once this much is waiting
 };
 
 struct PipeStats {
@@ -114,6 +114,8 @@ public:
     bool full() const { return queued_ms() > pace_limit_ms_; }
     // The tempo now: 1 plays as made, 0.5 twice as slow.
     double tempo() const { return tempo_.load(std::memory_order_relaxed); }
+    // The waiting sound the clock-paced game steers to: 90 ms while it keeps up; room for the longest recent frame while it does not.
+    double steer_ms() const;
     // Drop what is waiting (a state was loaded); the device thread does it before its next block.
     void flush() { flush_.store(true, std::memory_order_relaxed); }
 

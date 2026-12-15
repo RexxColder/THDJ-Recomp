@@ -29,6 +29,10 @@ override EXPLICIT_FMA: bool = false;
 // the host builds the draw program twice: HAS_MIP = false (plain, the one every draw without mipmap words uses, built at start) and
 // HAS_MIP = true (built in the background, used by the batches that carry a mipmap table). With false every use below folds away.
 override HAS_MIP: bool = false;
+// Filter overrides (BT3-Recomp's Bilinear / Force Bilinear toggles): PS2_BILINEAR=0 point-samples every texture, and
+// PS2_FORCE_BILINEAR=1 samples every texture bilinear even when the GS asks for point.
+override BILINEAR: u32 = 1u;
+override FORCE_BILINEAR: u32 = 0u;
 
 // Where a*b+c is fused into one rounding differs between shader compilers: FXC and the graphics drivers fuse their own way and
 // Microsoft's DXC another, which moved a colour or a texel position by the last bit on a few pixels (docs/speed.md, section DXC).
@@ -791,9 +795,15 @@ fn bilinear_sub(s: Setup, u: f32, v: f32) -> vec4<f32> {
 // exactly the sum of inner-grid bilinear reads at offsets m = -(SCALE-1)..SCALE-1 inner texels, weighted (SCALE - |m|) per axis
 // (the tent is linear between multiples of 1/SCALE). So the copy keeps the inner resolution and the blur the game asked for: a
 // narrower blur showed the previous frame's fine stripes crisp next to the current ones (flickering lines on striped lights).
+fn bilinear_on(s: Setup) -> bool {
+    if (BILINEAR == 0u) { return false; }
+    if (FORCE_BILINEAR != 0u) { return true; }
+    return has(s, F_BILINEAR);
+}
+
 fn sample_scaled(s: Setup, uin: f32, vin: f32) -> u32 {
     let nf = f32(SCALE);
-    if (!has(s, F_BILINEAR)) {
+    if (!bilinear_on(s)) {
         return fetch_sub(s, i32(floor(uin * nf)), i32(floor(vin * nf)));
     }
     let u = uin * nf - 0.5;
@@ -932,7 +942,7 @@ fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
             let scale_f = f32(1u << hd_shift);
             let uhd = uin * scale_f;
             let vhd = vin * scale_f;
-            if (!has(s, F_BILINEAR)) {
+            if (!bilinear_on(s)) {
                 return fetch_at(s, texel_x_hd(s, i32(floor(uhd)), hd_shift), texel_y_hd(s, i32(floor(vhd)), hd_shift), k);
             }
             let u = uhd - 0.5;
@@ -946,7 +956,7 @@ fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
             return blend4(fetch_at(s, xa, ya, k), fetch_at(s, xb, ya, k), fetch_at(s, xa, yb, k), fetch_at(s, xb, yb, k), u - f32(x0), v - f32(y0));
         }
     }
-    if (!has(s, F_BILINEAR)) {
+    if (!bilinear_on(s)) {
         return fetch(s, i32(floor(uin)), i32(floor(vin)), k);
     }
     if (SCALE > 1u && upscaled_source) {
@@ -1653,7 +1663,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let is_hd_override = s.dec != 0xFFFFFFFFu && ((s.dec >> 28u) & 7u) > 0u;
             let direct = s.tpsm == 0x00u || s.tpsm == 0x01u || s.tpsm == 0x02u || s.tpsm == 0x0Au || s.tpsm >= 0x30u;
             // (a bilinear read of an upscaled picture is exact one to one by itself: snapped, all its samples would read the same spot)
-            let point = has(s, F_TME) && !is_hd_override && (!has(s, F_BILINEAR) || (direct && !upscaled_source)) && !mip_levels(s);
+            let point = has(s, F_TME) && !is_hd_override && (!bilinear_on(s) || (direct && !upscaled_source)) && !mip_levels(s);
             let near_x = abs(abs(du) - abs(dx)) <= abs(dx) * 0.05;
             let near_y = abs(abs(dv) - abs(dy)) <= abs(dy) * 0.05;
             let exact = abs(du) >= abs(dx) * 0.999 && abs(dv) >= abs(dy) * 0.999;

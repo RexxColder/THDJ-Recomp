@@ -2,6 +2,9 @@
 
 #include "gs.hpp"
 #include "queue.hpp"
+#ifdef PS2_GPU
+#include "gpu/gpu.hpp"
+#endif
 #include "../vif.hpp"
 #include "../vu_micro.hpp"
 
@@ -10,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -114,6 +118,8 @@ constexpr int kEndPacket = 0x100;
 // The data of this message are a gs::TripTicket standing for qwc quadwords of image data: a depth download's bytes, sent back
 // unchanged (gs.cpp).
 constexpr int kTripFlag = 0x200;
+// This message is a seam native batch (PS2_SEAMGPU), not a GIF packet: the drawing thread hands it to gpu::seam_packet.
+constexpr int kSeamFlag = 0x400;
 
 // Signs that the GIF is reading something that is not a packet (vertex data taken for a tag, which then sprays the rest over random
 // registers): writes to GS registers that do not exist, and XGKICK packets without an end. A game does neither on purpose. Counted
@@ -399,7 +405,135 @@ void render_reset() {
     for (Path &p : g_paths) p = Path{};
 }
 
+// PS2_GIFCENSUS=1: what the GIF stream is made of, per path, every 5 s and at shutdown, like BT3-Recomp's PS2X_GIFCENSUS: packets and
+// tags, vertices by PRIM (XYZ2/XYZF2 kicks in PACKED, A+D or REGLIST form), IMAGE bytes, A+D writes and the transfers they start
+// (BITBLTBUF, TRXDIR, TEX0). It walks the same bytes the GS gets, on the thread that draws (render() is never called from two threads
+// at once); off unless the variable is set, one bool check per message when it is off. No effect on the GS or the frame.
+namespace census {
+
+struct Class {
+    std::uint64_t pkts = 0, bytes = 0, tags = 0, image_bytes = 0, ad_writes = 0, bitblt = 0, trxdir = 0, tex0 = 0;
+    std::uint64_t verts[8] = {};
+};
+struct Stream {
+    std::uint32_t nloop = 0, loop = 0, nreg = 0, reg = 0, flg = 0, prim = 7;
+    std::uint64_t regs = 0;
+    bool active = false;
+};
+Stream g_streams[4];
+Class g_cls[4];
+std::chrono::steady_clock::time_point g_since = std::chrono::steady_clock::now();
+
+bool enabled() {
+    static const bool on = [] { const char *v = std::getenv("PS2_GIFCENSUS"); return v && v[0] && v[0] != '0'; }();
+    return on;
+}
+
+void report(double dt) {
+    static const char *const prim_name[8] = {"pt", "ln", "lstrip", "tri", "tstrip", "tfan", "sprite", "?"};
+    std::fprintf(stderr, "[gifcensus] %.1fs, per second:\n", dt);
+    for (int p = 1; p < 4; ++p) {
+        Class &x = g_cls[p];
+        std::uint64_t tv = 0;
+        for (std::uint64_t v : x.verts) tv += v;
+        std::fprintf(stderr, "   path%d: %7.0f pk %8.0f KB %8.0f tags %9.0f verts [", p, x.pkts / dt, x.bytes / 1024.0 / dt, x.tags / dt, tv / dt);
+        for (int i = 0; i < 8; ++i)
+            if (x.verts[i]) std::fprintf(stderr, " %s %.0f%%", prim_name[i], 100.0 * static_cast<double>(x.verts[i]) / static_cast<double>(tv ? tv : 1));
+        std::fprintf(stderr, " ] image %6.0f KB, A+D %6.0f (bitblt %.0f trxdir %.0f tex0 %.0f)\n", x.image_bytes / 1024.0 / dt, x.ad_writes / dt, x.bitblt / dt,
+                     x.trxdir / dt, x.tex0 / dt);
+        x = Class{};
+    }
+}
+
+void flush() {
+    const auto now = std::chrono::steady_clock::now();
+    const double dt = std::chrono::duration<double>(now - g_since).count();
+    if (dt > 0.0) report(dt);
+    g_since = now;
+}
+
+inline void vertex(Class &c, const Stream &s) { ++c.verts[s.prim < 7 ? s.prim : 7]; }
+
+void walk(int path, const std::uint8_t *data, std::uint32_t qwc) {
+    Class &c = g_cls[path];
+    Stream &s = g_streams[path];
+    c.pkts++;
+    c.bytes += static_cast<std::uint64_t>(qwc) * 16;
+    for (std::uint32_t i = 0; i < qwc; ++i) {
+        const std::uint8_t *at = data + static_cast<std::size_t>(i) * 16;
+        if (!s.active) {
+            std::uint64_t lo, hi;
+            std::memcpy(&lo, at, 8);
+            std::memcpy(&hi, at + 8, 8);
+            s.nloop = static_cast<std::uint32_t>(lo) & 0x7FFFu;
+            s.flg = static_cast<std::uint32_t>(lo >> 58) & 3u;
+            s.nreg = static_cast<std::uint32_t>(lo >> 60) & 0xFu;
+            if (!s.nreg) s.nreg = 16;
+            s.regs = hi;
+            s.loop = 0;
+            s.reg = 0;
+            c.tags++;
+            if ((lo >> 46) & 1u) s.prim = static_cast<std::uint32_t>(lo >> 47) & 7u;  // PRE: the tag's PRIM
+            s.active = s.nloop != 0;
+            continue;
+        }
+        if (s.flg == 2u || s.flg == 3u) {  // IMAGE: the rest of the tag's qwords are pixels
+            const std::uint32_t take = std::min(s.nloop - s.loop, qwc - i);
+            c.image_bytes += static_cast<std::uint64_t>(take) * 16;
+            s.loop += take;
+            i += take - 1;
+            if (s.loop >= s.nloop) s.active = false;
+            continue;
+        }
+        if (s.flg == 0u) {  // PACKED: one 128-bit qword per register
+            std::uint64_t lo, hi;
+            std::memcpy(&lo, at, 8);
+            std::memcpy(&hi, at + 8, 8);
+            const std::uint32_t d = static_cast<std::uint32_t>(s.regs >> (s.reg * 4)) & 0xFu;
+            if (d == 0xEu) {
+                const std::uint32_t addr = static_cast<std::uint32_t>(hi) & 0xFFu;
+                c.ad_writes++;
+                if (addr == 0x00u) s.prim = static_cast<std::uint32_t>(lo) & 7u;
+                else if (addr == 0x04u || addr == 0x05u) vertex(c, s);
+                else if (addr == 0x50u) c.bitblt++;
+                else if (addr == 0x53u) c.trxdir++;
+                else if (addr == 0x06u || addr == 0x07u) c.tex0++;
+            } else if (d == 0x04u || d == 0x05u) {
+                if (!((hi >> 47) & 1u)) vertex(c, s);  // ADC set: no kick
+            } else if (d == 0x00u) {
+                s.prim = static_cast<std::uint32_t>(lo) & 7u;
+            }
+            if (++s.reg >= s.nreg) {
+                s.reg = 0;
+                if (++s.loop >= s.nloop) s.active = false;
+            }
+        } else {  // REGLIST: two 64-bit registers per qword
+            std::uint64_t halves[2];
+            std::memcpy(halves, at, 16);
+            for (int h = 0; h < 2 && s.active; ++h) {
+                const std::uint32_t d = static_cast<std::uint32_t>(s.regs >> (s.reg * 4)) & 0xFu;
+                if (d == 0x04u || d == 0x05u) vertex(c, s);
+                else if (d == 0x00u) s.prim = static_cast<std::uint32_t>(halves[h]) & 7u;
+                if (++s.reg >= s.nreg) {
+                    s.reg = 0;
+                    if (++s.loop >= s.nloop) s.active = false;
+                }
+            }
+        }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double>(now - g_since).count() >= 5.0) flush();
+}
+
+}  // namespace census
+
 void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
+    if (path & kSeamFlag) [[unlikely]] {
+#ifdef PS2_GPU
+        ps2::gs::gpu::seam_packet(data, qwc);
+#endif
+        return;
+    }
     gs::trace::g_path = path & 3;  // one store a message; the draw trace prints it with each shape
     if (path & kTripFlag) [[unlikely]] {
         path &= 3;
@@ -423,6 +557,7 @@ void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
         g_paths[path].active = false;
         return;
     }
+    if (census::enabled()) [[unlikely]] census::walk(path & 3, data, qwc);
     GsSink sink{path};
     walk(g_paths[path], data, qwc, sink);
 }
@@ -492,6 +627,17 @@ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
 
 void transfer_ticket(int path, const gs::TripTicket &ticket, std::uint32_t qwc) {
     transfer(path | kTripFlag, reinterpret_cast<const std::uint8_t *>(&ticket), qwc);
+}
+
+void transfer_seam(const std::uint8_t *data, std::uint32_t qwc) {
+    if (!qwc) return;
+    if (!gs::queue::active()) {
+        gs::path1_drawing(true);
+        render(1 | kSeamFlag, data, qwc);
+        gs::path1_drawing(false);
+        return;
+    }
+    gs::queue::post(gs::queue::kGif, static_cast<std::uint32_t>(1 | kSeamFlag), qwc, data, qwc * 16);
 }
 
 void scan_signals(int path, const std::uint8_t *data, std::uint32_t qwc) { scan(g_scan[path], data, qwc, false, path); }
@@ -574,6 +720,7 @@ void reset_path1_scan() { g_scan[1] = Path{}; }
 bool busy(int path) { return g_paths[path].active; }
 
 void stats() {
+    if (census::enabled()) census::flush();
     for (int p = 1; p < 4; ++p)
         std::fprintf(stderr, "[gif] path %d tags: packed %llu reglist %llu image %llu\n", p,
                      static_cast<unsigned long long>(g_tags[p][0]), static_cast<unsigned long long>(g_tags[p][1]),
@@ -631,6 +778,8 @@ void set_path3_masked(bool masked) {
         h.flowing = !h.data.empty();
     }
 }
+
+bool path3_masked() { return (g_stat & 2u) != 0; }
 
 }
 
