@@ -57,7 +57,7 @@ namespace frontend
     {
         int screen = 0;    // 0 = main (Jugar / Configuracion / Salir), 1 = settings
         int selected = 0;  // main: 0 Jugar, 1 Configuracion, 2 Salir
-        int row = 0;       // settings: 0 perfil, 1 pantalla, 2 widescreen, 3 resolucion, 4 texto y menus, 5 filtro de texturas, 6 volver
+        int row = 0;       // settings: 0 perfil, 1 pantalla, 2 widescreen, 3 resolucion, 4 texto y menus, 5 filtro de texturas, 6 teclado, 7 volver
         int profile = 0;
         bool fullscreen = false;
         bool widescreen = false;
@@ -65,6 +65,7 @@ namespace frontend
         int scale = 1;       // 1..4 (PS2_SCALE)
         int sharp = 1;       // 0 suave, 1 nitido, 2 nitido max (PS2_SHARP_2D)
         int tex_filter = 0;  // 0 normal, 1 forzar bilinear, 2 point (PS2_BILINEAR / PS2_FORCE_BILINEAR)
+        int key_template = 0; // 0 THDJ, 1 PCSX2, 2 personalizado (detectado de keys.ini por window.cpp)
         std::vector<std::string> profile_names;
         std::string notice;  // the last change ("Perfil: hardware") or the settings problem
         // Where the last drawing put the rows, in window pixels, for the mouse. hit_kind: 0 main, 1 settings.

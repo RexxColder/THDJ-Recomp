@@ -47,11 +47,12 @@ machine.
 
 Optional switches:
 
-- **IOP AOT (SIO2MAN, opt-in at runtime):** add
-  `-DPS2_IOP_AOT_IRX="$PWD/iop_irx" -DPS2_IOP_AOT_MODULES="SIO2MAN:0x20000"` (with `SIO2MAN.IRX` from
-  your own disc in `iop_irx/`). On a native Windows build `ioprecomp.exe` runs at build time. Without
-  this option the runner stays 100 % IOP-interpreted, which is the same default as without the flag
-  (`PS2_IOP_AOT=0`).
+- **IOP AOT (all 11 THDJ modules, on by default when built):** add
+  `-DPS2_IOP_AOT_IRX="$PWD/iop_irx"` (with the disc's `*.IRX` files in `iop_irx/`; the default
+  `PS2_IOP_AOT_MODULES` has the 11 THDJ modules and their bases). On a native Windows build
+  `ioprecomp.exe` runs at build time. Without this option no module is translated and the runner
+  stays 100 % IOP-interpreted; when translations are built `PS2_IOP_AOT=0`/`off`/`none` goes back
+  to the interpreter.
 - **FreeType:** found automatically when CMake sees a FreeType built for the target. Without it the
   front-end (`--frontend`) uses its built-in pixel font (and still draws the logo); no DLL is needed.
   Do not link a Linux `libfreetype.so` into a Windows build: if cross-compiling from Linux, pass

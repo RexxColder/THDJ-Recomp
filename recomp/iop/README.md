@@ -39,12 +39,16 @@ ioprecomp SIO2MAN.IRX --name SIO2MAN --base 0x20000 \
 - `--dump-functions`: print the function map (entry, exports, `jal`/`j` targets, `lui`+
   `ori`/`addiu` pointers).  The map is report-only; codegen uses the dense entry table.
 
-CMake integration: configure with `-DPS2_IOP_AOT_IRX=<folder with *.IRX>` and, optionally,
-`-DPS2_IOP_AOT_MODULES="SIO2MAN:0x20000;SIO2D:0x21100"`.  The `ps2run` target gets the
-generated files; without `PS2_IOP_AOT_IRX` nothing is generated.
+CMake integration: configure with `-DPS2_IOP_AOT_IRX=<folder with *.IRX>`; the default
+`PS2_IOP_AOT_MODULES` translates THDJ's 11 modules at the bases in the table below (override it
+with e.g. `-DPS2_IOP_AOT_MODULES="SIO2MAN:0x20000;SIO2D:0x21100"` for other games).  The `ps2run`
+target gets the generated files; without `PS2_IOP_AOT_IRX` nothing is generated and every module
+stays in the interpreter.
 
-Runtime flags: `PS2_IOP_AOT` (default `0`; `1`/`all` or a comma-separated list of names),
-`PS2_IOP_AOT_TRACE=1`, `PS2_IOP_AOT_FAIL=1` (a hash/base/code mismatch or a fallback aborts).
+Runtime flags: `PS2_IOP_AOT` (default: every translated module, the same as `1`/`all`/`on`; empty
+or unset also means all; `0`/`off`/`none` disables the fast path; or a comma-separated list of
+module names), `PS2_IOP_AOT_TRACE=1`, `PS2_IOP_AOT_FAIL=1` (a hash/base/code mismatch or a fallback
+aborts).
 
 ## THDJ's IRX modules
 
@@ -66,8 +70,9 @@ the `break` instructions (27 in total, none in SIO2MAN).
 | RAD_IOP_SIDE | 0x50300 | 0x0000..0x0CBC | 815/815 | 0 |
 | EZPCM | 0x51500 | 0x0000..0x5F28 | 6090/6090 | 0 |
 
-SIO2MAN is the pilot enabled in this tree; the rest are translated by the same command and
-need their own A/B before they are enabled.
+All 11 modules are translated by default and enabled in the runtime by default (the `break`s are
+assertion traps and are not executed in boot, race, 2P or state loads; they remain in the
+interpreter as the exact fallback if a trap fires).
 
 ## What is exact
 

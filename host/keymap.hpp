@@ -69,6 +69,21 @@ bool assign_input(Config &config, int action, int input, std::vector<int> &chang
 void restore_default_inputs(Config &config, std::vector<int> &changed);
 Config defaults();
 
+// Keyboard templates for the controller (Configuracion -> Teclado):
+//   kTemplateThdj   the port's classic default (WASD walk, IJKL camera, Space/Enter Cross, mouse buttons...)
+//   kTemplatePcsx2  PCSX2's default keyboard mapping (pcsx2/Input/InputManager.cpp GetKeyboardGenericBindingMapping):
+//                   arrows D-pad; WASD left stick; T/F/G/H right stick (up/left/down/right); I/J/K/L Triangle/Square/Cross/Circle;
+//                   Q/E L1/R1; 1/2/3/4 L2/L3/R2/R3; Enter Start; Backspace Select.
+constexpr int kTemplateThdj = 0, kTemplatePcsx2 = 1, kTemplateCount = 2;
+const char *template_name(int id);                 // "THDJ", "PCSX2"
+int template_from_name(const std::string &text);   // "thdj"/"default"/"0", "pcsx2"/"1", else -1
+Config pcsx2_defaults();
+// Sets the 24 standard pad actions (D-pad, sticks, face, shoulders, L3/R3, Start, Select) from the template; mouse, picture,
+// pace and the extra Roll/Rage/Help/Menu keys stay as they are.
+void apply_template(Config &config, int id);
+// kTemplateThdj, kTemplatePcsx2, or -1 when the standard pad keys are a custom mix.
+int detect_template(const Config &config);
+
 // Reads the text of a key file on top of `config` (which starts as defaults()). Every problem becomes a line in `problems`; the
 // line it is about is ignored, the rest still counts.
 void parse(const std::string &text, Config &config, std::vector<std::string> &problems);

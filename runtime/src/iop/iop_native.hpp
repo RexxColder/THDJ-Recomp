@@ -8,9 +8,9 @@
 // without leaving a C++ frame behind, and the interpreter remains the fallback for every address
 // the translation does not cover.
 //
-// PS2_IOP_AOT: 0/empty (default) interpreter only; 1/all every translated module; or a comma
-// separated list of module names (e.g. sio2man).  PS2_IOP_AOT_TRACE=1 logs registration and
-// fallbacks.  PS2_IOP_AOT_FAIL=1 turns a hash/base mismatch into a fault (tests).
+// PS2_IOP_AOT: unset/empty/1/all/on (default) every translated module; 0/off/none interpreter
+// only; or a comma separated list of module names (e.g. sio2man).  PS2_IOP_AOT_TRACE=1 logs
+// registration and fallbacks.  PS2_IOP_AOT_FAIL=1 turns a hash/base mismatch into a fault (tests).
 #include "iop.hpp"
 #include "kernel.hpp"
 

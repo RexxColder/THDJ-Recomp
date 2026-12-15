@@ -90,9 +90,9 @@ void init() {
     std::string value = env ? env : "";
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) value.erase(value.begin());
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.pop_back();
-    if (value.empty() || value == "0" || upper(value) == "OFF" || upper(value) == "NONE") {
+    if (value == "0" || upper(value) == "OFF" || upper(value) == "NONE") {
         g_mode = 0;
-    } else if (value == "1" || upper(value) == "ALL" || upper(value) == "ON") {
+    } else if (value.empty() || value == "1" || upper(value) == "ALL" || upper(value) == "ON") {
         g_mode = 1;
     } else {
         g_mode = 2;

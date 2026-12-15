@@ -19,9 +19,11 @@ set(PS2_RUNTIME_LIB "" CACHE FILEPATH "libps2runtime.a built earlier from this s
 # IOP AOT (recomp/iop/): the game's IRX modules translated to C++ at build time.  The output is
 # derived from Sony/ps2sdk code and the game's own disc, so it goes to the build folder and is never
 # part of the source tree.  With PS2_IOP_AOT_IRX empty nothing is translated and the interpreter
-# runs every module; PS2_IOP_AOT (runtime) still defaults to 0 even when translations are built.
+# runs every module; when translations are built, PS2_IOP_AOT (runtime) defaults to running every
+# translated module (PS2_IOP_AOT=0/off/none goes back to the interpreter for all of them).
 set(PS2_IOP_AOT_IRX "" CACHE PATH "Folder with the game's IOP *.IRX modules to translate (empty: none)")
-set(PS2_IOP_AOT_MODULES "SIO2MAN:0x20000" CACHE STRING "IRX modules to translate, NAME:BASE entries separated by ';'")
+set(PS2_IOP_AOT_MODULES "SIO2MAN:0x20000;SIO2D:0x21100;DBCMAN:0x23F00;MC2_D:0x29100;DS2U_D:0x2DF00;CDVDSTM:0x30600;LIBSD:0x35300;SDRDRV:0x3AD00;FILEIO:0x3CB00;RAD_IOP_SIDE:0x50300;EZPCM:0x51500"
+    CACHE STRING "IRX modules to translate, NAME:BASE entries separated by ';'")
 set(PS2_IOP_AOT_GENERATED "${CMAKE_BINARY_DIR}/iop_aot" CACHE PATH "Folder for the translated IOP modules")
 
 # ps2run.exe with no DLL next to it (SDL2 and winpthread linked in): the single-file pack (scripts/extract_disc.py bundle). The normal Windows build

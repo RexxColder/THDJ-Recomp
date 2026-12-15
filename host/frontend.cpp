@@ -462,7 +462,7 @@ namespace frontend
     {
         if (delta == 0) return;
         if (state.screen == 0) state.selected = (state.selected + delta + 3) % 3;
-        else state.row = std::clamp(state.row + delta, 0, 6);
+        else state.row = std::clamp(state.row + delta, 0, 7);
     }
 
     void side(MenuState &state, int delta, const Settings &settings)
@@ -509,6 +509,13 @@ namespace frontend
             static const char *const kFilter[] = {"Normal", "Forzar bilinear", "Point"};
             state.notice = std::string("Filtro de texturas: ") + kFilter[state.tex_filter];
         }
+        else if (state.row == 6)
+        {
+            if (state.key_template == 2) state.key_template = delta > 0 ? 0 : 1;  // custom -> THDJ / PCSX2
+            else state.key_template = 1 - state.key_template;
+            static const char *const kTemplates[] = {"THDJ", "PCSX2", "Personalizado"};
+            state.notice = std::string("Teclado (mando): ") + kTemplates[state.key_template] + " (escrito en keys.ini)";
+        }
     }
 
     Action confirm(MenuState &state, const Settings &settings)
@@ -524,7 +531,7 @@ namespace frontend
             }
             return Action::quit;
         }
-        if (state.row == 6)
+        if (state.row == 7)
         {
             state.screen = 0;
             return Action::none;

@@ -47,6 +47,22 @@ Mouse buttons: `Left Mouse`, `Right Mouse`, `Middle Mouse`, `Mouse X1` (back), `
 Two keys on one action are fine; two opposite directions cancel. The keyboard drives **controller port 1** only; player 2
 needs a second controller.
 
+### PCSX2 keyboard template (Configuración → Teclado)
+
+`Configuración → Teclado (mando)` switches between the THDJ default above and **PCSX2's default keyboard mapping**
+(`pcsx2/Input/InputManager.cpp`, `GetKeyboardGenericBindingMapping`), the template used by the PCSX2 community when playing
+with a keyboard as the controller. The choice writes the 24 standard pad lines into `keys.ini` (mouse, picture and extra
+keys stay as they are); `Personalizado` is shown when `keys.ini` has custom keys. `PS2_KEYBOARD_TEMPLATE=thdj|pcsx2` applies
+a template for one run without rewriting the file.
+
+| PS2 | PCSX2 keyboard | | PS2 | PCSX2 keyboard |
+|---|---|---|---|---|
+| D-pad | Up / Down / Left / Right arrows | | Triangle / Circle | I / L |
+| Left stick | W / A / S / D | | Square / Cross | J / K |
+| Right stick | T (up) / G (down) / F (left) / H (right) | | L1 / R1 | Q / E |
+| Start / Select | Enter / Backspace | | L2 / R2 | 1 / 3 |
+| | | | L3 / R3 | 2 / 4 |
+
 ### Reserved keys
 
 F1, F2, F5, F8, F9 and F11 belong to the program (quick menu, picture look, quick save, quick load, problem report, full
@@ -118,7 +134,8 @@ or set `SDL_GAMECONTROLLERCONFIG` / `SDL_GAMECONTROLLERCONFIG_FILE`. The log say
 
 ## Limits
 
-- No controller-button remapping (the physical A/B/X/Y layout is fixed); keyboard and mouse are remappable in `keys.ini`.
+- No controller-button remapping (the physical A/B/X/Y layout is fixed); keyboard and mouse are remappable in `keys.ini`
+  or with the THDJ / PCSX2 keyboard template in `Configuración`.
 - No PC text entry: the keyboard mirrors pad buttons; names in the game are typed with the game's on-screen keyboard.
 - No advanced haptics (trigger rumble, DualSense adaptive triggers, player LED).
 - `menu = M` and `help = H` are ignored for compatibility with old default files; use another key.

@@ -1,4 +1,5 @@
 #include "ps2/disc.hpp"
+#include "ps2/os.hpp"
 #include "ps2/state_request.hpp"
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
@@ -416,6 +417,9 @@ int main(int argc, char **argv) {
     ps2::read_switches();  // the switches the runtime tests as plain flags
     register_generated_code();
     register_generated_vu();
+    // The generated 2FF8 table still gates its registration on a non-empty PS2_VU2FF8_AOT; the runtime
+    // default is on, so give it the default when the variable is not set (PS2_VU2FF8_AOT=0 turns it off).
+    if (const char *two_ff8 = std::getenv("PS2_VU2FF8_AOT"); !two_ff8 || !*two_ff8) ps2::os::set_env("PS2_VU2FF8_AOT", "1");
     register_generated_vu_2ff8();
 
     ps2::init_graphics();

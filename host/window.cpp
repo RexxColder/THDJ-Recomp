@@ -548,6 +548,10 @@ void load_keys() {
     if (have) keymap::parse(text, config, problems);
     for (const std::string &p : problems) std::fprintf(stderr, "[keys] %s, %s\n", g_keys_path.c_str(), p.c_str());
     g_keys = config;
+    if (const int tpl = keymap::template_from_name(ps2::os::env("PS2_KEYBOARD_TEMPLATE")); tpl >= 0) {
+        keymap::apply_template(g_keys, tpl);
+        std::fprintf(stderr, "[keys] keyboard template %s from PS2_KEYBOARD_TEMPLATE\n", keymap::template_name(tpl));
+    }
     if (!g_look_forced && config.look >= 0) g_look = config.look;
     g_keys.look = g_look;
     apply_video_options();
@@ -912,6 +916,19 @@ void rewrite_keys_file(const std::function<std::string(const std::string &)> &ch
     } else {
         std::fprintf(stderr, "[keys] cannot write %s: the %s is kept until the game closes\n", g_keys_path.c_str(), what);
     }
+}
+
+// Applies a keyboard template to the running keys and writes its 24 standard pad lines into keys.ini (other lines stay).
+void set_keyboard_template(int id) {
+    if (id < 0 || id >= keymap::kTemplateCount) return;
+    keymap::apply_template(g_keys, id);
+    rewrite_keys_file([&](const std::string &t) {
+        std::string out = t;
+        for (int a = 0; a <= keymap::Select; ++a) out = keymap::with_inputs(out, a, g_keys.inputs[a]);
+        return out;
+    }, "keyboard template");
+    ps2::os::set_env("PS2_KEYBOARD_TEMPLATE", keymap::template_name(id));
+    std::fprintf(stderr, "[keys] keyboard template %s: written to %s\n", keymap::template_name(id), g_keys_path.c_str());
 }
 
 // F2: the next look (step -1: the one before, from the quick menu). The title says which one, and the choice goes into keys.ini (the
@@ -2107,6 +2124,11 @@ bool open_window(bool fullscreen) {
 // caller continues into the game; when SALIR is chosen the window is closed here and the caller returns from main.
 bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state) {
     SDL_ShowCursor(SDL_ENABLE);
+    {
+        const int tpl = keymap::detect_template(g_keys);
+        state.key_template = tpl < 0 ? 2 : tpl;
+        std::fprintf(stderr, "[keys] keyboard template in use: %s\n", tpl < 0 ? "custom" : keymap::template_name(tpl));
+    }
     SDL_SetWindowTitle(g_window, "Tony Hawk's Downhill Jam - front-end");
     SDL_SetWindowMinimumSize(g_window, 640, 360);
     if (!g_renderer && !create_renderer()) {
@@ -2121,6 +2143,7 @@ bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state
     int texture_w = 0, texture_h = 0;
     bool running = true, play = false, dirty = true;
     int applied_mode = state.window_mode;
+    int applied_key_template = state.key_template;
     const Uint32 started = SDL_GetTicks();
     const auto env_ms = [](const char *name) -> Uint32 {
         const std::string text = ps2::os::env(name);
@@ -2145,6 +2168,11 @@ bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state
         if (applied_mode != state.window_mode) {
             apply_window_mode(g_window, state.window_mode, state.widescreen);
             applied_mode = state.window_mode;
+            dirty = true;
+        }
+        if (state.key_template != applied_key_template) {
+            if (state.key_template < 2) set_keyboard_template(state.key_template);
+            applied_key_template = state.key_template;
             dirty = true;
         }
         if (dirty) {

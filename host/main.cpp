@@ -1129,6 +1129,9 @@ int main(int argc, char **argv) {
     }
     register_generated_code();
     register_generated_vu();
+    // The generated 2FF8 table still gates its registration on a non-empty PS2_VU2FF8_AOT; the runtime
+    // default is on, so give it the default when the variable is not set (PS2_VU2FF8_AOT=0 turns it off).
+    if (const char *two_ff8 = std::getenv("PS2_VU2FF8_AOT"); !two_ff8 || !*two_ff8) ps2::os::set_env("PS2_VU2FF8_AOT", "1");
     register_generated_vu_2ff8();
     // Main processor code the build does not know (code a game copies into a window while it runs) is translated and compiled on the
     // spot, the game waiting (docs/ee-live.md). On in a window, off in headless runs unless PS2_EE_LIVE asks (a headless run is how

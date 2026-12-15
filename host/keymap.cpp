@@ -197,6 +197,51 @@ Config defaults() {
     return c;
 }
 
+Config pcsx2_defaults() {
+    // PCSX2 default keyboard binding (InputManager.cpp GetKeyboardGenericBindingMapping), with the same control numbers the
+    // port uses; TFGH = right stick up/down/left/right (T up, H right, G down, F left in PCSX2's naming).
+    Config c = defaults();
+    const auto set = [&](Action a, std::vector<int> inputs) { c.inputs[a] = std::move(inputs); };
+    set(DpadUp, {SDL_SCANCODE_UP}), set(DpadDown, {SDL_SCANCODE_DOWN}), set(DpadLeft, {SDL_SCANCODE_LEFT}), set(DpadRight, {SDL_SCANCODE_RIGHT});
+    set(LeftUp, {SDL_SCANCODE_W}), set(LeftDown, {SDL_SCANCODE_S}), set(LeftLeft, {SDL_SCANCODE_A}), set(LeftRight, {SDL_SCANCODE_D});
+    set(RightUp, {SDL_SCANCODE_T}), set(RightDown, {SDL_SCANCODE_G}), set(RightLeft, {SDL_SCANCODE_F}), set(RightRight, {SDL_SCANCODE_H});
+    set(Triangle, {SDL_SCANCODE_I}), set(Square, {SDL_SCANCODE_J}), set(Cross, {SDL_SCANCODE_K}), set(Circle, {SDL_SCANCODE_L});
+    set(L1, {SDL_SCANCODE_Q}), set(R1, {SDL_SCANCODE_E});
+    set(L2, {SDL_SCANCODE_1}), set(R2, {SDL_SCANCODE_3});
+    set(L3, {SDL_SCANCODE_2}), set(R3, {SDL_SCANCODE_4});
+    set(Start, {SDL_SCANCODE_RETURN}), set(Select, {SDL_SCANCODE_BACKSPACE});
+    return c;
+}
+
+const char *template_name(int id) {
+    static const char *const names[kTemplateCount] = {"THDJ", "PCSX2"};
+    return names[id < 0 || id >= kTemplateCount ? 0 : id];
+}
+
+int template_from_name(const std::string &text) {
+    const std::string t = squash(text);
+    if (t.empty()) return -1;
+    if (t == "thdj" || t == "default" || t == "clasico" || t == "0") return kTemplateThdj;
+    if (t == "pcsx2" || t == "1") return kTemplatePcsx2;
+    return -1;
+}
+
+void apply_template(Config &config, int id) {
+    const Config t = id == kTemplatePcsx2 ? pcsx2_defaults() : defaults();
+    for (int a = 0; a <= Select; ++a) config.inputs[a] = t.inputs[a];
+}
+
+int detect_template(const Config &config) {
+    const auto same = [&](const Config &t) {
+        for (int a = 0; a <= Select; ++a)
+            if (config.inputs[a] != t.inputs[a]) return false;
+        return true;
+    };
+    if (same(pcsx2_defaults())) return kTemplatePcsx2;
+    if (same(defaults())) return kTemplateThdj;
+    return -1;
+}
+
 std::string input_name(int input) {
     switch (input) {
     case kMouseLeft: return "Left Mouse";

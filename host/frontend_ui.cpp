@@ -617,7 +617,7 @@ namespace frontend
                 L.logo_y = static_cast<int>(h * 0.028f);
                 L.title_px = std::clamp(static_cast<int>(std::lround(34.f * s)), 24, 44);
                 L.title_y = L.logo_y + L.logo_h + static_cast<int>(h * 0.018f);
-                L.rows = 7;
+                L.rows = 8;
                 L.panel_w = std::min(static_cast<int>(w * 0.82f), static_cast<int>(940.f * s));
                 L.panel_w = std::max(std::min(w - 40, 360), L.panel_w);
                 L.panel_x = (w - L.panel_w) / 2;
@@ -782,7 +782,7 @@ namespace frontend
         static int last_screen = -1;
         const double dt = last_t > 0.0 ? std::min(0.05, t - last_t) : 0.0;
         last_t = t;
-        const int count = screen == 0 ? 3 : 7;
+        const int count = screen == 0 ? 3 : 8;
         const int index = screen == 0 ? state.selected : state.row;
         const float target_y = static_cast<float>(L.y0 + index * (L.item_h + L.gap));
         if (last_screen != screen || dt == 0.0) hl_y = target_y;
@@ -855,15 +855,17 @@ namespace frontend
             static const char *const kModeName[] = {"Ventana", "Sin bordes", "Pantalla completa"};
             static const char *const kSharpName[] = {"Suave", "Nítido", "Nítido máx"};
             static const char *const kFilterName[] = {"Normal", "Forzar bilinear", "Point"};
-            const std::string labels[7] = {"Perfil", "Pantalla", "Widescreen", "Resolución", "Texto y menús", "Filtro de texturas", "Volver"};
-            const std::string values[7] = {profile,
+            static const char *const kTemplateValue[] = {"THDJ", "PCSX2", "Personalizado"};
+            const std::string labels[8] = {"Perfil", "Pantalla", "Widescreen", "Resolución", "Texto y menús", "Filtro de texturas", "Teclado (mando)", "Volver"};
+            const std::string values[8] = {profile,
                                            kModeName[std::clamp(state.window_mode, 0, 2)],
                                            state.widescreen ? "Sí" : "No",
                                            std::to_string(std::clamp(state.scale, 1, 4)) + "x",
                                            kSharpName[std::clamp(state.sharp, 0, 2)],
                                            kFilterName[std::clamp(state.tex_filter, 0, 2)],
+                                           kTemplateValue[std::clamp(state.key_template, 0, 2)],
                                            ""};
-            for (int i = 0; i < 7; ++i)
+            for (int i = 0; i < 8; ++i)
             {
                 const float row_y = y0 + i * (item_h + gap);
                 const float lit = 1.f - clamp01(std::fabs((glow_y + item_h * 0.5f) - (row_y + item_h * 0.5f)) / (item_h + gap));
@@ -876,7 +878,7 @@ namespace frontend
                     const int avail = L.panel_w - static_cast<int>(item_h * 0.42f) * 2 - text_width(true, L.row_px, labels[i]) - 30;
                     const std::string v = fit_text(false, vpx, values[i], std::max(40, avail));
                     const int vy = static_cast<int>(std::lround(row_y + (item_h - text_height(false, vpx, v)) * 0.5f));
-                    if (i <= 5)
+                    if (i <= 6)
                     {
                         const int arrow_px = std::max(14, static_cast<int>(vpx * 1.15f));
                         const int aw = text_width(true, arrow_px, "›");

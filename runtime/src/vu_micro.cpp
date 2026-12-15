@@ -1877,10 +1877,11 @@ void run_entry(int unit, std::uint32_t pc) {
         if (live::ready()) install_live();
         // PS2_VU2FF8_AOT: an entry whose delay slot is the BAL to 0x3410: the interpreter runs the pair and the subroutine exactly
         // and stops at the block the subroutine returns to (0x3010, 0x30A0, ...), which the build already compiles. The rest of the
-        // call then runs in compiled code; without PS2_VU2FF8_AOT nothing of this is reached.
+        // call then runs in compiled code; PS2_VU2FF8_AOT=0 turns this off.
         static const bool two_ff8_aot = [] {
+            // Default on: unset or empty enables it; PS2_VU2FF8_AOT=0 turns it off.
             const char *v = std::getenv("PS2_VU2FF8_AOT");
-            return v && *v && std::strcmp(v, "0") != 0;
+            return !v || std::strcmp(v, "0") != 0;
         }();
         static std::uint64_t two_ff8_slices = 0;
         if (two_ff8_aot) {
