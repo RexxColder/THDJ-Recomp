@@ -78,7 +78,6 @@ de la consola (GS, SPU2, IPU, DMA, VIF, GIF) se emula en un runtime propio con p
 | 🛹 **Juego completo jugable** | Carrera 1P y 2P split-screen a 60 fps; las 8 ciudades cargan y corren; tutorial y career con guardado. |
 | 🖥️ **Front-end en la misma ventana** | Menú con logo THDJ, texto antialias FreeType (Noto Sans) y botones animados; *Jugar* arranca el juego en el mismo proceso y ventana. |
 | 🎛️ **Configuración visual** | Perfil · Pantalla (ventana / sin bordes / completa) · Widescreen · Resolución 1x–4x · Texto y menús (suave/nítido/nítido máx) · Filtro de texturas (normal/forzar bilinear/point) · **Teclado (mando): plantilla THDJ o PCSX2**. |
-| 🧾 **Menú Options del juego reemplazado** | La pantalla **Options** original se reemplaza por una con su misma estética (banner rojo, lista centrada, barra inferior) que conserva **Audio / Video, Cheat Codes, Locators y Vibration** y suma **Resolution, Text & Menus, Screen, Widescreen, Texture Filter, Keyboard**. Funciona con teclado, mando o **mouse** (clic en la fila / mitad izquierda-derecha). `PS2_GAME_OPTIONS=0` muestra el menú original. |
 | 🪟 **Modos de ventana** | Ventana resizable, borderless en el monitor elegido y fullscreen desktop (`PS2_WINDOW_MODE`, `PS2_MONITOR`, `PS2_WINDOW_W/H`). |
 | 🧵 **Texture packs PCSX2** | Reemplazo de texturas por identidad `<TEX0Hash>-<CLUTHash>-<bits>`, PNG/DDS, cache en disco, HD 2x/4x/8x y toggle en caliente. |
 | 💾 **Guardado** | Memory card PS2 real (con copia segura), quick save/load F5/F8, F9 con reporte y snapshot opcional (RAM, VRAM, draws). |
@@ -216,7 +215,6 @@ builtins vectoriales de Clang). Guía completa: [`docs/windows-build.md`](docs/w
 | `PS2_BILINEAR=0` | Point sampling global (equivalente a *Bilinear OFF* de BT3-Recomp) |
 | `PS2_FORCE_BILINEAR=1` | Fuerza bilinear aunque el GS pida point |
 | `PS2_WINDOW_MODE=0/1/2` | Ventana resizable / sin bordes / pantalla completa (+ `PS2_MONITOR`, `PS2_WINDOW_W/H`) |
-| `PS2_GAME_OPTIONS=0` | Desactiva el reemplazo del menú Options del juego (se ve el menú original) |
 | `PS2_VU_LIVE=0` | Sin intérprete/JIT vivo de VU: VU1/VU0 100 % AOT |
 | `PS2_VU2FF8_AOT=0` | Apaga el slice AOT del VU1 2FF8 (por defecto ya está **ON**) |
 | `PS2_IOP_AOT=0` | Apaga el AOT del IOP y vuelve al intérprete (por defecto corren los **11 IRX AOT**; `=1`/lista por nombres también sirve) |
@@ -264,7 +262,6 @@ builtins vectoriales de Clang). Guía completa: [`docs/windows-build.md`](docs/w
 - [`docs/keys.md`](docs/keys.md) — teclado, mouse, gamepad y `keys.ini`
 - [`docs/sound-pad.md`](docs/sound-pad.md) — audio SPU2, time-stretch, pad
 - [`docs/windows-build.md`](docs/windows-build.md) — compilación cruzada Windows (llvm-mingw, SDL2, wgpu-native)
-- [`docs/game-options.md`](docs/game-options.md) — menú Options reemplazado: estética original, entradas originales reenviadas y opciones del port
 - [`README` original de ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) — toolchain y
   flujo general de recompilación
 - [`LICENSE`](LICENSE) — MIT
@@ -304,9 +301,6 @@ in a C++20 runtime with **WebGPU/SDL2** presentation.
   front-end, GTK4 launcher and portable deploy.
 - **Video options:** internal scale 1x–4x, 2D sharpening, window modes (windowed/borderless/fullscreen),
   bilinear/point overrides, optional PCSX2 texture packs.
-- **In-game Options:** the game's Options screen is replaced by a host overlay in the original style, keeping Audio/Video,
-  Cheat Codes, Locators and Vibration (forwarded to the native menu) and adding Resolution, Text & Menus, Screen,
-  Widescreen, Texture Filter and Keyboard (THDJ/PCSX2). Mouse clicks supported; `PS2_GAME_OPTIONS=0` restores the native screen.
 - **Status:** one open visual bug (left/bottom void in races, the game's finite 2F40 backdrop; fill is
   cosmetic), native WebGPU seam limited to batch 2F40 plus VIF1 mesh import Phase 1 (opt-in), Windows tested
   under Wine with llvm-mingw (no MSVC). EE, VU and IOP game code are all AOT by default.
