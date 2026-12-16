@@ -37,6 +37,8 @@ struct Config {
     int scale = 0;             // the inner resolution (1 to 4 times the console's) used at the next start, 0 when the file has no 'scale' line
     int sharp_2d = -1;         // how upscaled 2D art is filtered (0 soft, 1 sharp, 2 sharpest) at the next start, -1 when the file has no line
     std::string pace;          // the picture pace ('30', '60', 'off', ...; ps2/pace.hpp) used at the next start, "" when the file has no 'pace' line
+    int texture_filter = -1;   // 0 normal, 1 force bilinear, 2 point (BT3-Recomp's Bilinear/Force Bilinear); -1 when the file has no line
+    int window_mode = -1;      // 0 windowed, 1 borderless, 2 fullscreen (PS2_WINDOW_MODE); -1 when the file has no line
 };
 
 // The picture looks the F2 key goes through. The number is also the video option bits (ps2/video.hpp): bit 0 smooth edges, bit 1 soft, bit 2 sharp (look 4: cubic enlargement + light sharpening; look 5 = sharp + smooth edges).
@@ -51,6 +53,9 @@ std::string with_scale(const std::string &file_text, int scale);
 // the same for the 'sharp_2d' line (the quick menu's 2D art filter, used when the game starts the next time)
 std::string with_sharp_2d(const std::string &file_text, int sharp);
 const char *sharp_2d_word(int sharp);  // "soft", "sharp", "sharpest"
+// the same for the 'texture_filter' line (normal, force, point) and the 'window_mode' line (0, 1, 2)
+std::string with_texture_filter(const std::string &file_text, int filter);
+std::string with_window_mode(const std::string &file_text, int mode);
 
 const char *action_name(int action);  // the word used in keys.ini
 

@@ -168,6 +168,15 @@ const char *sharp_2d_word(int sharp) {
 
 std::string with_sharp_2d(const std::string &file_text, int sharp) { return with_line(file_text, "sharp2d", std::string("sharp_2d = ") + sharp_2d_word(sharp)); }
 
+std::string with_texture_filter(const std::string &file_text, int filter) {
+    static const char *const kWords[] = {"normal", "force", "point"};
+    return with_line(file_text, "texturefilter", std::string("texture_filter = ") + kWords[filter < 0 || filter > 2 ? 0 : filter]);
+}
+
+std::string with_window_mode(const std::string &file_text, int mode) {
+    return with_line(file_text, "windowmode", "window_mode = " + std::to_string(mode < 0 || mode > 2 ? 0 : mode));
+}
+
 bool is_reserved(int input) {
     return input == SDL_SCANCODE_F1 || input == SDL_SCANCODE_F2 || input == SDL_SCANCODE_F5 || input == SDL_SCANCODE_F8 || input == SDL_SCANCODE_F9 || input == SDL_SCANCODE_F11;
 }
@@ -337,6 +346,22 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else config.sharp_2d = found;
             continue;
         }
+        if (name == "texturefilter" || name == "filter") {
+            const std::string v = squash(value);
+            if (v == "normal" || v == "0" || v == "gs") config.texture_filter = 0;
+            else if (v == "force" || v == "forcebilinear" || v == "bilinear" || v == "1") config.texture_filter = 1;
+            else if (v == "point" || v == "nearest" || v == "2") config.texture_filter = 2;
+            else bad("texture_filter is normal, force or point, ignored");
+            continue;
+        }
+        if (name == "windowmode") {
+            const std::string v = squash(value);
+            if (v == "windowed" || v == "window" || v == "0") config.window_mode = 0;
+            else if (v == "borderless" || v == "1") config.window_mode = 1;
+            else if (v == "fullscreen" || v == "full" || v == "2") config.window_mode = 2;
+            else bad("window_mode is windowed, borderless or fullscreen (0, 1, 2), ignored");
+            continue;
+        }
         if (name == "pace") {
             if (ps2::pace::parse(value)) config.pace = value;
             else bad("pace is 30, 20, 15, 60 or off (30 copy for a game with one shown buffer), ignored");
@@ -439,6 +464,13 @@ std::string default_file_text() {
         "# before), sharp (the default: each texel keeps its colour, its edges stay smooth) or sharpest. Used when the game starts;\n"
         "# the quick menu (F1) writes it here. PS2_SHARP_2D (0, 1, 2), when it is set, wins over this line.\n"
         "# sharp_2d = sharp\n"
+        "\n# Texture filter (the BT3-Recomp Bilinear / Force Bilinear switches): normal (the GS filtering), force (bilinear on every\n"
+        "# texture, even the ones the GS samples point) or point (point-sample every texture). The in-game Options screen writes it\n"
+        "# here; PS2_BILINEAR / PS2_FORCE_BILINEAR win. Used when the game starts.\n"
+        "# texture_filter = normal\n"
+        "\n# Window mode at start: windowed (0), borderless (1) or fullscreen (2). PS2_WINDOW_MODE wins; the in-game Options screen\n"
+        "# writes it here.\n"
+        "# window_mode = 0\n"
         "\n# The picture pace, for a game that runs too fast because it moves on once per picture: 30 holds it to one new picture every\n"
         "# second TV refresh, as a real PS2 shows it (20: every third). 60 or off turns it off, also for a game the program paces by\n"
         "# itself. Used when the game starts. PS2_PACE, when it is set, wins over this line. When the log's last [pace] line says the game\n"

@@ -46,10 +46,12 @@
 #include <vector>
 
 #include "frontend.hpp"
+#include "gameoptions.hpp"
 #include "keymap.hpp"
 #include "quickmenu.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/hitch.hpp"
+#include "ps2/memory.hpp"
 #include "ps2/os.hpp"
 #include "ps2/video.hpp"
 #include "stretch.hpp"
@@ -174,6 +176,40 @@ std::string g_note_text;  // not empty while the note is up
 Uint32 g_note_until = 0;
 bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
 std::uint64_t g_script_extra = 0;  // the pad script's clock goes on while the menu is open (the game's frames stand still)
+
+// ---- in-game Options screen replacement (gameoptions.hpp) ----
+void apply_window_mode(SDL_Window *window, int mode, bool widescreen);  // defined with open_window below
+struct GameOptionsReplacement
+{
+    bool active = false;
+    gameoptions::Model model;
+    Uint32 cooldown_until = 0;   // after forwarding a tap: let the game act before probing again
+    Uint32 next_probe = 0;
+    Uint32 next_native_probe = 0;
+    Uint32 opened_ticks = 0;
+};
+GameOptionsReplacement g_gopts;
+struct InjectedTap
+{
+    std::uint16_t buttons = 0;
+    int hold = 4;
+    int rest = 10;
+};
+struct PadInjection
+{
+    bool active = false;
+    std::vector<InjectedTap> taps;
+    std::size_t index = 0;
+    int phase = 0;  // 0 hold, 1 rest
+    int remaining = 0;
+    std::uint16_t current = 0;
+    std::uint64_t last_frame = 0;
+};
+PadInjection g_inject;
+const bool g_game_options_enabled = [] {
+    const char *v = std::getenv("PS2_GAME_OPTIONS");
+    return !(v && *v && std::strcmp(v, "0") != 0);
+}();
 
 void refresh_title() {
     std::string title = g_speed_title;
@@ -548,6 +584,11 @@ void load_keys() {
     if (have) keymap::parse(text, config, problems);
     for (const std::string &p : problems) std::fprintf(stderr, "[keys] %s, %s\n", g_keys_path.c_str(), p.c_str());
     g_keys = config;
+    if (g_keys.texture_filter >= 0 && ps2::os::env("PS2_BILINEAR").empty() && ps2::os::env("PS2_FORCE_BILINEAR").empty()) {
+        ps2::os::set_env("PS2_BILINEAR", g_keys.texture_filter == 2 ? "0" : "1");
+        ps2::os::set_env("PS2_FORCE_BILINEAR", g_keys.texture_filter == 1 ? "1" : "0");
+    }
+    if (g_keys.window_mode >= 0 && ps2::os::env("PS2_WINDOW_MODE").empty()) ps2::os::set_env("PS2_WINDOW_MODE", std::to_string(g_keys.window_mode));
     if (const int tpl = keymap::template_from_name(ps2::os::env("PS2_KEYBOARD_TEMPLATE")); tpl >= 0) {
         keymap::apply_template(g_keys, tpl);
         std::fprintf(stderr, "[keys] keyboard template %s from PS2_KEYBOARD_TEMPLATE\n", keymap::template_name(tpl));
@@ -861,7 +902,7 @@ void poll_port(int port) {
         l2 = r2 = 0xFF;
         ps2::clear_pad_presses(port);
     }
-    if (g_menu.is_open()) g_block_input[port] = true;
+    if (g_menu.is_open() || g_gopts.active || g_inject.active) g_block_input[port] = true;
     if (g_block_input[port]) {
         if (!pressed) g_block_input[port] = false;  // all let go: from the next pass on the game gets this port again
         pressed = 0;
@@ -871,6 +912,11 @@ void poll_port(int port) {
         ps2::clear_pad_presses(port);
     } else {
         rumble(port);  // while the game waits its rumble is not sent again, so it stops after 200 ms
+    }
+    if (port == 0 && g_inject.active) {  // synthetic taps that forward the replaced Options entries to the native menu
+        pressed = g_inject.current;
+        lx = ly = rx = ry = 0x80;
+        l2 = r2 = 0xFF;
     }
     static std::uint64_t last[2] = {~0ull, ~0ull};
     const std::uint64_t state = pressed | (static_cast<std::uint64_t>(rx) << 16) | (static_cast<std::uint64_t>(ry) << 24) | (static_cast<std::uint64_t>(lx) << 32) |
@@ -961,7 +1007,7 @@ void window_pixels(int &w, int &h) {
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again = true) {
     if (show_again) g_menu_redraw = true;
-    g_overlay_on = g_menu.is_open() || !g_note_text.empty();
+    g_overlay_on = g_menu.is_open() || g_gopts.active || !g_note_text.empty();
     if (!g_overlay_on) {
 #ifdef PS2_GPU
         if (g_gpu_present) ps2::gs::gpu::set_overlay(nullptr, 0, 0, 0, 0);
@@ -987,6 +1033,8 @@ void menu_paint(bool show_again = true) {
             v.key_note = g_key_note;
         }
         g_menu.draw(w, h, v, g_menu_picture);
+    } else if (g_gopts.active) {
+        gameoptions::draw(g_gopts.model, w, h, g_menu_picture);
     } else {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
     }
@@ -1209,6 +1257,391 @@ void menu_command(quickmenu::Command c, int step) {
     menu_paint();
 }
 
+// ---- in-game Options screen replacement: probes, synthetic taps, actions, events ----
+bool probe_options_frame(bool require_screen, std::string *locators, std::string *vibration)
+{
+    static std::vector<std::uint32_t> px;
+    std::uint32_t w = 0, h = 0;
+    if (!ps2::display_frame(px, w, h)) return false;
+    if (w != 640 || h < 430) return false;
+    if (require_screen)
+    {
+        int red = 0;
+        for (int y = 10; y < std::min<int>(135, static_cast<int>(h)); ++y)
+            for (int x = 100; x < 545; ++x)
+            {
+                const std::uint32_t v = px[static_cast<std::size_t>(y) * w + x];
+                const int r = static_cast<int>(v & 255), g = static_cast<int>((v >> 8) & 255), b = static_cast<int>((v >> 16) & 255);
+                if (r > 110 && g < 80 && b < 80) ++red;
+            }
+        if (red <= 6000) return false;
+        const auto band = [&](int y0, int y1) {
+            int count = 0;
+            y1 = std::min(y1, static_cast<int>(h) - 1);
+            for (int y = y0; y <= y1; ++y)
+                for (int x = 180; x < 500; ++x)
+                {
+                    const std::uint32_t v = px[static_cast<std::size_t>(y) * w + x];
+                    const int r = static_cast<int>(v & 255), g = static_cast<int>((v >> 8) & 255), b = static_cast<int>((v >> 16) & 255);
+                    if ((r > 165 && g > 165 && b > 165) || (r > 170 && g > 140 && b < 130)) ++count;
+                }
+            return count;
+        };
+        const int b191 = band(191, 209), b221 = band(221, 238), b250 = band(250, 268), b280 = band(280, std::min(335, static_cast<int>(h) - 1));
+        if (b191 < 850 || b221 < 850 || b250 < 850 || b280 > 100) return false;
+    }
+    if (locators || vibration)
+    {
+        const auto rightmost = [&](int y0, int y1) {
+            int best = -1;
+            y1 = std::min(y1, static_cast<int>(h) - 1);
+            for (int y = y0; y <= y1; ++y)
+                for (int x = 180; x < 500; ++x)
+                {
+                    const std::uint32_t v = px[static_cast<std::size_t>(y) * w + x];
+                    const int r = static_cast<int>(v & 255), g = static_cast<int>((v >> 8) & 255);
+                    if (r > 150 && g > 150 && x > best) best = x;
+                }
+            return best;
+        };
+        if (locators)
+        {
+            const int xl = rightmost(221, 239);
+            if (xl >= 462) *locators = "Leader Only";
+            else if (xl >= 450) *locators = "Always On";
+            else if (xl >= 300) *locators = "Off";
+        }
+        if (vibration)
+        {
+            const int xv = rightmost(250, 269);
+            if (xv >= 407) *vibration = "Off";
+            else if (xv >= 300) *vibration = "On";
+        }
+    }
+    return true;
+}
+
+void inject_poll()
+{
+    if (!g_inject.active) return;
+    const std::uint64_t frame = ps2::frames_run();
+    while (g_inject.last_frame < frame && g_inject.active)
+    {
+        ++g_inject.last_frame;
+        if (g_inject.remaining > 0) --g_inject.remaining;
+        if (g_inject.remaining > 0) continue;
+        if (g_inject.phase == 0)
+        {
+            g_inject.phase = 1;
+            g_inject.current = 0;
+            g_inject.remaining = g_inject.taps[g_inject.index].rest;
+        }
+        else
+        {
+            ++g_inject.index;
+            if (g_inject.index >= g_inject.taps.size())
+            {
+                g_inject.active = false;
+                g_inject.current = 0;
+                if (!g_gopts.active)
+                {
+                    g_gopts.cooldown_until = SDL_GetTicks() + 900;
+                    g_gopts.next_probe = 0;
+                }
+                break;
+            }
+            g_inject.phase = 0;
+            g_inject.current = g_inject.taps[g_inject.index].buttons;
+            g_inject.remaining = g_inject.taps[g_inject.index].hold;
+        }
+    }
+}
+
+void inject_start(std::vector<InjectedTap> taps)
+{
+    g_inject = PadInjection{};
+    if (taps.empty()) return;
+    g_inject.active = true;
+    g_inject.taps = std::move(taps);
+    g_inject.index = 0;
+    g_inject.phase = 0;
+    g_inject.current = g_inject.taps[0].buttons;
+    g_inject.remaining = g_inject.taps[0].hold;
+    g_inject.last_frame = ps2::frames_run();
+    g_block_input[0] = g_block_input[1] = true;
+}
+
+std::vector<InjectedTap> option_taps(int target_row, std::uint16_t action)
+{
+    // The native Options menu keeps its selected row in EE RAM at 0x0054F810 (0 Audio/Video, 1 Cheat Codes, 2 Locators,
+    // 3 Vibration; verified with state diffs and the PS2_WATCH write at 0x00154218). Move it with D-pad taps, then act.
+    const int raw = static_cast<int>(ps2::ld32(0x0054F810u));
+    const int current = (raw >= 0 && raw <= 3) ? raw : 0;
+    const int target = std::clamp(target_row, 0, 3);
+    const int forward = (target - current + 4) & 3, backward = (current - target + 4) & 3;
+    const bool use_down = forward <= backward;
+    const int count = use_down ? forward : backward;
+    std::vector<InjectedTap> taps;
+    for (int i = 0; i < count; ++i) taps.push_back({static_cast<std::uint16_t>(use_down ? kDown : kUp), 4, 10});
+    if (action) taps.push_back({action, 4, 10});
+    return taps;
+}
+
+void live_set_resolution(int scale)
+{
+    scale = std::clamp(scale, 1, 4);
+    g_scale_now = g_scale_next = scale;
+    ps2::set_video_scale(static_cast<std::uint32_t>(scale));
+    g_keys.scale = scale;
+    rewrite_keys_file([scale](const std::string &t) { return keymap::with_scale(t, scale); }, "resolution");
+    std::fprintf(stderr, "[game-options] resolution %dx\n", scale);
+}
+
+void game_options_back_to_main()
+{
+    if (!g_gopts.active && !g_inject.active) return;
+    g_gopts.active = false;
+    g_block_input[0] = g_block_input[1] = true;
+    menu_paint();
+    SDL_ShowCursor(SDL_DISABLE);
+    apply_mouse_mode();
+    inject_start({{kTriangle, 4, 10}});
+    std::fprintf(stderr, "[game-options] closing Options (Triangle)\n");
+}
+
+void game_options_adjust(int row, int dir)
+{
+    if (dir == 0) return;
+    if (row == gameoptions::Locators || row == gameoptions::Vibration)
+    {
+        const int native_row = row == gameoptions::Locators ? 2 : 3;
+        inject_start(option_taps(native_row, dir < 0 ? kLeft : kRight));
+        std::fprintf(stderr, "[game-options] %s %s (forwarded to native Options)\n", row == gameoptions::Locators ? "locators" : "vibration",
+                     dir < 0 ? "left" : "right");
+        return;
+    }
+    switch (row)
+    {
+    case gameoptions::Resolution:
+        g_gopts.model.scale = (std::clamp(g_gopts.model.scale, 1, 4) - 1 + dir + 4) % 4 + 1;
+        live_set_resolution(g_gopts.model.scale);
+        break;
+    case gameoptions::TextMenus:
+        g_gopts.model.sharp = (std::clamp(g_gopts.model.sharp, 0, 2) + dir + 3) % 3;
+        g_sharp_next = g_gopts.model.sharp;
+        g_keys.sharp_2d = g_sharp_next;
+        rewrite_keys_file([](const std::string &t) { return keymap::with_sharp_2d(t, g_sharp_next); }, "2D art filter");
+        std::fprintf(stderr, "[game-options] text & menus -> %s (next start)\n", keymap::sharp_2d_word(g_sharp_next));
+        break;
+    case gameoptions::ScreenMode:
+        g_gopts.model.screen = (std::clamp(g_gopts.model.screen, 0, 2) + dir + 3) % 3;
+        apply_window_mode(g_window, g_gopts.model.screen, g_gopts.model.widescreen);
+        ps2::os::set_env("PS2_WINDOW_MODE", std::to_string(g_gopts.model.screen));
+        g_keys.window_mode = g_gopts.model.screen;
+        rewrite_keys_file([mode = g_gopts.model.screen](const std::string &t) { return keymap::with_window_mode(t, mode); }, "window mode");
+        std::fprintf(stderr, "[game-options] window mode %d\n", g_gopts.model.screen);
+        break;
+    case gameoptions::Widescreen:
+        g_gopts.model.widescreen = !g_gopts.model.widescreen;
+        ps2::g_options.widescreen = g_gopts.model.widescreen;
+        std::fprintf(stderr, "[game-options] widescreen %s\n", g_gopts.model.widescreen ? "on" : "off");
+        break;
+    case gameoptions::TextureFilter:
+        g_gopts.model.texture_filter = (std::clamp(g_gopts.model.texture_filter, 0, 2) + dir + 3) % 3;
+        ps2::os::set_env("PS2_BILINEAR", g_gopts.model.texture_filter == 2 ? "0" : "1");
+        ps2::os::set_env("PS2_FORCE_BILINEAR", g_gopts.model.texture_filter == 1 ? "1" : "0");
+        g_keys.texture_filter = g_gopts.model.texture_filter;
+        rewrite_keys_file([filter = g_gopts.model.texture_filter](const std::string &t) { return keymap::with_texture_filter(t, filter); }, "texture filter");
+        std::fprintf(stderr, "[game-options] texture filter %d (next start)\n", g_gopts.model.texture_filter);
+        break;
+    case gameoptions::KeyboardTemplate:
+        g_gopts.model.keyboard = 1 - std::clamp(g_gopts.model.keyboard, 0, 1);
+        set_keyboard_template(g_gopts.model.keyboard == 1 ? keymap::kTemplatePcsx2 : keymap::kTemplateThdj);
+        break;
+    default: break;
+    }
+    menu_paint();
+}
+
+void game_options_confirm(int row)
+{
+    if (row == gameoptions::AudioVideo || row == gameoptions::CheatCodes)
+    {
+        const int target = row == gameoptions::AudioVideo ? 0 : 1;
+        g_gopts.active = false;
+        g_block_input[0] = g_block_input[1] = true;
+        menu_paint();
+        SDL_ShowCursor(SDL_DISABLE);
+        apply_mouse_mode();
+        inject_start(option_taps(target, kCross));
+        std::fprintf(stderr, "[game-options] opening native %s\n", row == gameoptions::AudioVideo ? "Audio / Video" : "Cheat Codes");
+    }
+    else if (row == gameoptions::Back)
+    {
+        game_options_back_to_main();
+    }
+    else if (row >= gameoptions::Resolution && row <= gameoptions::KeyboardTemplate)
+    {
+        game_options_adjust(row, 1);
+    }
+}
+
+bool game_options_event(const SDL_Event &e)
+{
+    if (e.type == SDL_KEYDOWN)
+    {
+        if (e.key.repeat) return true;
+        switch (e.key.keysym.scancode)
+        {
+        case SDL_SCANCODE_UP: case SDL_SCANCODE_W:
+            g_gopts.model.selected = (g_gopts.model.selected + gameoptions::kRowCount - 1) % gameoptions::kRowCount;
+            menu_paint();
+            break;
+        case SDL_SCANCODE_DOWN: case SDL_SCANCODE_S:
+            g_gopts.model.selected = (g_gopts.model.selected + 1) % gameoptions::kRowCount;
+            menu_paint();
+            break;
+        case SDL_SCANCODE_LEFT: case SDL_SCANCODE_A: game_options_adjust(g_gopts.model.selected, -1); break;
+        case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_D: game_options_adjust(g_gopts.model.selected, 1); break;
+        case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
+            game_options_confirm(g_gopts.model.selected);
+            break;
+        case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_BACKSPACE: game_options_back_to_main(); break;
+        default: break;
+        }
+        return true;
+    }
+    if (e.type == SDL_KEYUP) return true;
+    if (e.type == SDL_CONTROLLERBUTTONDOWN)
+    {
+        switch (e.cbutton.button)
+        {
+        case SDL_CONTROLLER_BUTTON_DPAD_UP:
+            g_gopts.model.selected = (g_gopts.model.selected + gameoptions::kRowCount - 1) % gameoptions::kRowCount;
+            menu_paint();
+            break;
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+            g_gopts.model.selected = (g_gopts.model.selected + 1) % gameoptions::kRowCount;
+            menu_paint();
+            break;
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: game_options_adjust(g_gopts.model.selected, -1); break;
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: game_options_adjust(g_gopts.model.selected, 1); break;
+        case SDL_CONTROLLER_BUTTON_A: game_options_confirm(g_gopts.model.selected); break;
+        case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_Y: case SDL_CONTROLLER_BUTTON_BACK: game_options_back_to_main(); break;
+        default: break;
+        }
+        return true;
+    }
+    if (e.type == SDL_CONTROLLERBUTTONUP) return true;
+    if (e.type == SDL_MOUSEMOTION)
+    {
+        if (e.motion.xrel || e.motion.yrel)
+        {
+            int x = 0, y = 0, ww = 1, wh = 1, pw = 0, ph = 0;
+            SDL_GetMouseState(&x, &y);
+            SDL_GetWindowSize(g_window, &ww, &wh);
+            window_pixels(pw, ph);
+            const int row = gameoptions::hit(g_gopts.model, pw, ph, x * pw / std::max(ww, 1), y * ph / std::max(wh, 1));
+            if (row >= 0 && row != g_gopts.model.selected)
+            {
+                g_gopts.model.selected = row;
+                menu_paint();
+            }
+        }
+        return true;
+    }
+    if (e.type == SDL_MOUSEBUTTONDOWN)
+    {
+        if (e.button.button == SDL_BUTTON_RIGHT)
+        {
+            game_options_back_to_main();
+            return true;
+        }
+        if (e.button.button == SDL_BUTTON_LEFT)
+        {
+            int x = 0, y = 0, ww = 1, wh = 1, pw = 0, ph = 0;
+            SDL_GetMouseState(&x, &y);
+            SDL_GetWindowSize(g_window, &ww, &wh);
+            window_pixels(pw, ph);
+            const int px = x * pw / std::max(ww, 1), py = y * ph / std::max(wh, 1);
+            const int row = gameoptions::hit(g_gopts.model, pw, ph, px, py);
+            if (row >= 0)
+            {
+                g_gopts.model.selected = row;
+                if (row >= gameoptions::Locators && row <= gameoptions::KeyboardTemplate)
+                {
+                    float s = 1.f;
+                    int ox = 0, oy = 0;
+                    gameoptions::layout(pw, ph, s, ox, oy);
+                    const float lx = static_cast<float>(px - ox) / std::max(s, 0.001f);
+                    game_options_adjust(row, lx < 320.f ? -1 : 1);
+                }
+                else
+                {
+                    game_options_confirm(row);
+                }
+            }
+        }
+        return true;
+    }
+    if (e.type == SDL_MOUSEBUTTONUP || e.type == SDL_MOUSEWHEEL) return true;
+    return false;
+}
+
+void poll_game_options()
+{
+    inject_poll();
+    if (!g_game_options_enabled || g_menu.is_open()) return;
+    const Uint32 now = SDL_GetTicks();
+    if (g_gopts.active)
+    {
+        if (!g_inject.active && static_cast<Sint32>(now - g_gopts.next_native_probe) >= 0)
+        {
+            g_gopts.next_native_probe = now + 160;
+            std::string loc = g_gopts.model.locators, vib = g_gopts.model.vibration;
+            if (probe_options_frame(false, &loc, &vib) && (loc != g_gopts.model.locators || vib != g_gopts.model.vibration))
+            {
+                g_gopts.model.locators = loc;
+                g_gopts.model.vibration = vib;
+                menu_paint();
+            }
+        }
+        return;
+    }
+    if (g_inject.active) return;
+    if (static_cast<Sint32>(now - g_gopts.cooldown_until) < 0) return;
+    if (static_cast<Sint32>(now - g_gopts.next_probe) < 0) return;
+    g_gopts.next_probe = now + 100;
+    std::string loc = "Off", vib = "On";
+    if (!probe_options_frame(true, &loc, &vib)) return;
+    g_gopts.active = true;
+    g_gopts.model = gameoptions::Model{};
+    g_gopts.model.selected = 0;
+    g_gopts.model.locators = loc;
+    g_gopts.model.vibration = vib;
+    g_gopts.model.scale = std::clamp(static_cast<int>(ps2::video_scale()), 1, 4);
+    g_gopts.model.sharp = std::clamp(g_sharp_next, 0, 2);
+    const std::string env_mode = ps2::os::env("PS2_WINDOW_MODE");
+    if (!env_mode.empty())
+        g_gopts.model.screen = std::clamp(std::atoi(env_mode.c_str()), 0, 2);
+    else
+    {
+        const Uint32 flags = SDL_GetWindowFlags(g_window);
+        g_gopts.model.screen = (flags & SDL_WINDOW_FULLSCREEN) ? 2 : (flags & SDL_WINDOW_BORDERLESS) ? 1 : 0;
+    }
+    g_gopts.model.widescreen = ps2::g_options.widescreen;
+    const std::string bil = ps2::os::env("PS2_BILINEAR"), force = ps2::os::env("PS2_FORCE_BILINEAR");
+    g_gopts.model.texture_filter = (!bil.empty() && bil == "0") ? 2 : (!force.empty() && force != "0") ? 1 : 0;
+    g_gopts.model.keyboard = keymap::detect_template(g_keys) == keymap::kTemplatePcsx2 ? 1 : 0;
+    g_gopts.opened_ticks = now;
+    g_gopts.next_native_probe = now + 200;
+    g_block_input[0] = g_block_input[1] = true;
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+    SDL_ShowCursor(SDL_ENABLE);
+    std::fprintf(stderr, "[game-options] Options screen replaced (%s, %s)\n", loc.c_str(), vib.c_str());
+    menu_paint();
+}
+
 bool is_help_key(SDL_Scancode k) {
     const std::vector<int> &keys = g_keys.inputs[keymap::Help];
     return std::find(keys.begin(), keys.end(), static_cast<int>(k)) != keys.end();
@@ -1235,6 +1668,7 @@ bool menu_pointer_select() {
 // Keys, buttons and the mouse for the menu. True when the event was the menu's (while it is open every key and button is).
 bool menu_event(const SDL_Event &e) {
     using quickmenu::Command;
+    if (g_gopts.active) return game_options_event(e);
     if (!g_menu.is_open()) {
         if (e.type == SDL_KEYDOWN && !e.key.repeat && is_menu_key(e.key.keysym.scancode)) {
             open_menu((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode)).c_str());
@@ -1452,6 +1886,7 @@ void poll() {
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     poll_port(0);
     poll_port(1);
+    poll_game_options();
     show_notice();
     if (g_menu_redraw) menu_show_again();
     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)
@@ -1462,10 +1897,10 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
     if (w != g_tex_w || h != g_tex_h) {
         if (g_texture) SDL_DestroyTexture(g_texture);
         g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, static_cast<int>(w), static_cast<int>(h));
-        SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
         g_tex_w = w;
         g_tex_h = h;
     }
+    SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
     SDL_UpdateTexture(g_texture, nullptr, rgba, static_cast<int>(w * 4));
     SDL_RenderClear(g_renderer);
     SDL_RenderCopy(g_renderer, g_texture, nullptr, nullptr);
@@ -1622,8 +2057,11 @@ void show_speed() {
     const std::uint64_t now = SDL_GetPerformanceCounter();
     const int cur_scale = static_cast<int>(ps2::video_scale());
     if (cur_scale != g_scale_now) {
-        g_scale_now = g_scale_next = g_keys.scale = cur_scale;
-        rewrite_keys_file([cur_scale](const std::string &t) { return keymap::with_scale(t, cur_scale); }, "resolution");
+        // A live switch can be refused by the card path (PS2_GPU_HW=1 keeps its 1x targets), which resets video_scale to the old
+        // value: keep the chosen next-start scale in keys.ini instead of overwriting it with the one still in force.
+        g_scale_now = cur_scale;
+        if (cur_scale == g_scale_next) g_keys.scale = cur_scale;
+        else g_scale_next = g_keys.scale > 0 ? g_keys.scale : cur_scale;
     }
     if (!start) {
         start = now;
@@ -2128,6 +2566,19 @@ bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state
         const int tpl = keymap::detect_template(g_keys);
         state.key_template = tpl < 0 ? 2 : tpl;
         std::fprintf(stderr, "[keys] keyboard template in use: %s\n", tpl < 0 ? "custom" : keymap::template_name(tpl));
+        // Keys.ini can carry the resolution, 2D filter, texture filter and window mode (the in-game Options screen writes them):
+        // sync the settings screen with what is actually in force, unless the launcher/settings already set them.
+        auto env_int = [](const char *name, int fallback, int lo, int hi) {
+            const std::string text = ps2::os::env(name);
+            if (text.empty()) return fallback;
+            return std::clamp(std::atoi(text.c_str()), lo, hi);
+        };
+        state.window_mode = env_int("PS2_WINDOW_MODE", state.window_mode, 0, 2);
+        state.fullscreen = state.window_mode == 2;
+        state.scale = env_int("PS2_SCALE", state.scale, 1, 4);
+        state.sharp = env_int("PS2_SHARP_2D", state.sharp, 0, 2);
+        const std::string bil = ps2::os::env("PS2_BILINEAR"), force = ps2::os::env("PS2_FORCE_BILINEAR");
+        state.tex_filter = (!bil.empty() && bil == "0") ? 2 : (!force.empty() && force != "0") ? 1 : 0;
     }
     SDL_SetWindowTitle(g_window, "Tony Hawk's Downhill Jam - front-end");
     SDL_SetWindowMinimumSize(g_window, 640, 360);
