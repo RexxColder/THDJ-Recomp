@@ -2122,7 +2122,7 @@ bool open_window(bool fullscreen) {
 // the SDL renderer (the game's own present is set up later by run_window; on the WebGPU path attach_gpu takes the window after
 // this returns), so no second window and no second process. When PLAY is chosen the renderer and its texture are gone and the
 // caller continues into the game; when SALIR is chosen the window is closed here and the caller returns from main.
-bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state) {
+bool run_frontend(frontend::Settings &settings, frontend::MenuState &state) {
     SDL_ShowCursor(SDL_ENABLE);
     {
         const int tpl = keymap::detect_template(g_keys);
@@ -2152,18 +2152,112 @@ bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state
     };
     // Test aids, not part of the product: a front-end check with no keyboard can choose for the player after a moment.
     const Uint32 auto_play = env_ms("PS2_FE_AUTOPLAY"), auto_quit = env_ms("PS2_FE_AUTOQUIT");
+    // Install screen: pick an ISO and run first_run.py (verify + extract to data/disc, the portable deploy's disc folder). The
+    // installer is a child process on a thread, so the list keeps answering while it works; its output goes to savedata/logs/install.log.
+    std::atomic<bool> install_busy{false};
+    std::atomic<int> install_rc{-1};
+    bool iso_test_started = false;
+    const auto start_install = [&](const std::string &iso) {
+        if (install_busy.load()) return;
+        const std::string root = settings.runtime_dir;
+        std::error_code ec;
+        if (root.empty() || !std::filesystem::is_regular_file(ps2::os::path(root + "/first_run.py"), ec)) {
+            state.install_state = 0;
+            state.install_message = "Falta first_run.py junto a ps2run: no se puede instalar desde aca.";
+            state.notice = "No se encontro el instalador (first_run.py).";
+            dirty = true;
+            return;
+        }
+        if (iso.empty() || !std::filesystem::is_regular_file(ps2::os::path(iso), ec)) {
+            state.install_state = 0;
+            state.install_message = "No existe el archivo elegido: " + iso;
+            dirty = true;
+            return;
+        }
+        const std::string logdir = root + "/savedata/logs";
+        std::filesystem::create_directories(ps2::os::path(logdir), ec);
+        const std::string log = logdir + "/install.log";
+        const auto quote = [](const std::string &s) {
+#ifdef _WIN32
+            return std::string("\"") + s + "\"";
+#else
+            std::string out = "'";
+            for (char c : s) { if (c == '\'') out += "'\\''"; else out += c; }
+            return out + "'";
+#endif
+        };
+#ifdef _WIN32
+        const std::string cmd = "python " + quote(root + "/first_run.py") + " --iso " + quote(iso) + " --root " + quote(root) + " >> " + quote(log) + " 2>&1";
+#else
+        const std::string cmd = "python3 " + quote(root + "/first_run.py") + " --iso " + quote(iso) + " --root " + quote(root) + " >> " + quote(log) + " 2>&1";
+#endif
+        std::fprintf(stderr, "[frontend] installing from %s (first_run.py -> data/disc)\n", iso.c_str());
+        state.install_state = 1;
+        state.install_message = "Instalando " + iso;
+        state.notice = "Instalando... verificando la ISO y extrayendo el disco.";
+        install_busy.store(true);
+        install_rc.store(-1);
+        dirty = true;
+        std::thread([&install_busy, &install_rc, cmd]() {
+            const int raw = std::system(cmd.c_str());
+            install_rc.store(raw == 0 ? 0 : 1);
+            install_busy.store(false);
+        }).detach();
+    };
     {
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(g_window, &w, &h);
-        std::fprintf(stderr, "[frontend] window %dx%d, settings %s, profile %s%s\n", w, h, settings.file.empty() ? "(none)" : settings.file.c_str(),
-                     state.profile_names.empty() ? "default" : state.profile_names[state.profile].c_str(),
+        std::fprintf(stderr, "[frontend] window %dx%d, settings %s%s\n", w, h, settings.file.empty() ? "(none)" : settings.file.c_str(),
                      auto_play || auto_quit ? " (automatic test choice armed)" : "");
     }
     while (running) {
         if (auto_play || auto_quit) {
             const Uint32 elapsed = SDL_GetTicks() - started;
-            if (auto_quit && elapsed >= auto_quit) { play = false; running = false; break; }
-            if (auto_play && elapsed >= auto_play) { play = true; running = false; break; }
+            if (auto_quit && elapsed >= auto_quit && !install_busy.load()) { play = false; running = false; break; }
+            if (auto_play && elapsed >= auto_play && state.screen == 0) { play = true; running = false; break; }
+        }
+        // Test aid: PS2_FE_ISO=<image> on the install screen picks that image and starts the installer right away.
+        if (state.screen == 2 && !state.initial_iso.empty() && !install_busy.load() && state.install_state == 0 && !iso_test_started) {
+            iso_test_started = true;
+            const std::string iso = state.initial_iso;
+            state.initial_iso.clear();
+            start_install(iso);
+        }
+        if (state.screen == 2 && !install_busy.load() && install_rc.load() != -1) {
+            const int rc = install_rc.exchange(-1);
+            if (rc == 0) {
+                // The installer rewrote savedata/settings.json (and extracted data/disc): reload and go to the main menu.
+                {
+                    std::string file = settings.file;
+                    const bool template_file = file.empty() || file.find("launcher/settings.json") != std::string::npos ||
+                                               file.find("launcher\\settings.json") != std::string::npos;
+                    if (template_file) {
+                        const std::string fresh = frontend::find_settings(frontend::executable_dir(), std::string());
+                        if (!fresh.empty()) file = fresh;
+                    }
+                    if (!file.empty()) frontend::load_settings(file, settings);
+                }
+                frontend::apply_environment(settings);
+                frontend::init(settings, state);
+                std::fprintf(stderr, "[frontend] install finished: %s\n", frontend::game_present(settings) ? "game ready" : "game still missing");
+                if (frontend::game_present(settings)) {
+                    state.screen = 0;
+                    state.selected = 0;
+                    state.game_ready = true;
+                    state.notice = "Juego instalado. Ya podes jugar.";
+                } else {
+                    state.screen = 2;
+                    state.install_state = 0;
+                    state.install_message = "La instalacion termino pero no se encontro el disco: ver install.log";
+                }
+            } else {
+                frontend::browse_refresh(state, settings);
+                state.install_state = 0;
+                state.install_message = "Fallo la instalacion. Ver savedata/logs/install.log";
+                state.notice = "No se pudo instalar la ISO.";
+                std::fprintf(stderr, "[frontend] install failed: see savedata/logs/install.log\n");
+            }
+            dirty = true;
         }
         if (applied_mode != state.window_mode) {
             apply_window_mode(g_window, state.window_mode, state.widescreen);
@@ -2199,14 +2293,14 @@ bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state
         SDL_Event event;
         if (!SDL_WaitEventTimeout(&event, 16)) {
             const Uint32 elapsed = SDL_GetTicks() - started;
-            if (auto_quit && elapsed >= auto_quit) { play = false; running = false; }
-            else if (auto_play && elapsed >= auto_play) { play = true; running = false; }
+            if (auto_quit && elapsed >= auto_quit && !install_busy.load()) { play = false; running = false; }
+            else if (auto_play && elapsed >= auto_play && state.screen == 0) { play = true; running = false; }
             dirty = true;  // the selected button pulses and its sheen moves: redraw the front-end at ~60 fps
             continue;
         }
         frontend::Action action = frontend::Action::none;
         do {
-            if (event.type == SDL_QUIT) { play = false; running = false; }
+            if (event.type == SDL_QUIT) { if (!install_busy.load()) { play = false; running = false; } }
             else if (event.type == SDL_WINDOWEVENT &&
                      (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || event.window.event == SDL_WINDOWEVENT_EXPOSED || event.window.event == SDL_WINDOWEVENT_RESTORED))
                 dirty = true;
@@ -2221,7 +2315,7 @@ bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state
                 case SDLK_SPACE: action = frontend::confirm(state, settings); dirty = true; break;
                 case SDLK_ESCAPE:
                 case SDLK_BACKSPACE:
-                    if (!frontend::back(state)) { play = false; running = false; }
+                    if (!frontend::back(state, settings) && !install_busy.load()) { play = false; running = false; }
                     dirty = true;
                     break;
                 default: break;
@@ -2236,7 +2330,7 @@ bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state
                 case SDL_CONTROLLER_BUTTON_START: action = frontend::confirm(state, settings); dirty = true; break;
                 case SDL_CONTROLLER_BUTTON_B:
                 case SDL_CONTROLLER_BUTTON_BACK:
-                    if (!frontend::back(state)) { play = false; running = false; }
+                    if (!frontend::back(state, settings) && !install_busy.load()) { play = false; running = false; }
                     dirty = true;
                     break;
                 default: break;
@@ -2251,7 +2345,8 @@ bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state
                 const int index = frontend::hit(state, static_cast<int>(event.button.x * scale_x), static_cast<int>(event.button.y * scale_y));
                 if (index >= 0) {
                     if (state.screen == 0) state.selected = index;
-                    else state.row = index;
+                    else if (state.screen == 1) state.row = index;
+                    else state.iso_sel = std::clamp(state.iso_scroll + index, 0, static_cast<int>(state.iso_names.size()) - 1);
                     action = frontend::confirm(state, settings);
                     dirty = true;
                 }
@@ -2260,9 +2355,11 @@ bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state
                 dirty = true;
             }
             if (action == frontend::Action::play) { play = true; running = false; }
-            else if (action == frontend::Action::quit) { play = false; running = false; }
+            else if (action == frontend::Action::quit) { if (!install_busy.load()) { play = false; running = false; } }
+            else if (action == frontend::Action::install) start_install(state.chosen_iso);
         } while (running && SDL_PollEvent(&event));
     }
+    while (install_busy.load()) SDL_Delay(50);  // an installer thread holds references into this frame: let it finish
     if (texture) SDL_DestroyTexture(texture);
     if (g_renderer) {
         SDL_DestroyRenderer(g_renderer);
@@ -2276,9 +2373,9 @@ bool run_frontend(const frontend::Settings &settings, frontend::MenuState &state
         SDL_Quit();
         return false;
     }
-    // PLAY: the profile chosen in Configuracion is the one this run plays with, and the switches are this run's too. The keys
+    // PLAY: the switches chosen in Configuracion are this run's too (one run, no profiles). The keys
     // that chose PLAY must not reach the game as its first input.
-    frontend::apply_environment(settings, state.profile < static_cast<int>(state.profile_names.size()) ? state.profile_names[state.profile] : settings.profile);
+    frontend::apply_environment(settings);
     // The choices made in Configuracion win over settings.json env for this boot.
     ps2::os::set_env("PS2_SCALE", std::to_string(state.scale));
     ps2::os::set_env("PS2_SHARP_2D", std::to_string(state.sharp));

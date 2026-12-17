@@ -322,6 +322,7 @@ namespace frontend
         std::vector<std::filesystem::path> candidates;
         if (!exe_dir.empty())
         {
+            candidates.push_back(ps2::os::path(exe_dir) / "savedata" / "settings.json");
             candidates.push_back(ps2::os::path(exe_dir) / "settings.json");
             candidates.push_back(ps2::os::path(exe_dir) / "launcher" / "settings.json");
         }
@@ -333,14 +334,14 @@ namespace frontend
         return std::string();
     }
 
-    bool load_settings(const std::string &file, Settings &out)
+    bool load_settings(const std::string &path, Settings &out)
     {
+        const std::string file = path;  // `path` may be `out.file` itself: keep a copy before resetting `out`
         out = Settings{};
         out.file = file;
         if (file.empty())
         {
             out.problem = "No settings.json: paths y opciones salen de la linea de comandos.";
-            out.profiles["default"] = {};
             return false;
         }
         std::string text;
@@ -354,7 +355,6 @@ namespace frontend
         else
         {
             out.problem = "No se pudo leer " + file;
-            out.profiles["default"] = {};
             return false;
         }
         Json root;
@@ -362,46 +362,108 @@ namespace frontend
         if (!parser.value(root) || root.type != Json::Type::object)
         {
             out.problem = "settings.json invalido: " + (parser.error.empty() ? std::string("no es un objeto") : parser.error);
-            out.profiles["default"] = {};
             return false;
         }
 
-        std::filesystem::path base = ps2::os::path(file).parent_path();
-        if (base.empty()) base = std::filesystem::current_path();
-        const std::string raw_runtime = json_string(root.find("runtime_dir"));
-        if (raw_runtime.empty())
-            out.runtime_dir = ps2::os::utf8(base);
+        const Json *paths = root.find("paths");
+        const bool schema2 = paths && paths->type == Json::Type::object && (root.find("schema_version") || root.find("video"));
+        if (schema2)
+        {
+            // Portable deploy (launcher/settings_schema.py, schema v2): paths relative to the deploy root; the live file is
+            // savedata/settings.json (the template is launcher/settings.json), one folder below the root.
+            std::filesystem::path base = ps2::os::path(file).parent_path();
+            if (base.empty()) base = std::filesystem::current_path();
+            const std::string folder = ps2::os::utf8(base.filename());
+            const std::filesystem::path root_dir = (folder == "savedata" || folder == "launcher") ? base.parent_path() : base;
+            out.runtime_dir = ps2::os::utf8(root_dir.lexically_normal());
+            out.binary = json_string(paths->find("binary"));
+            out.elf = json_string(paths->find("elf"));
+            out.disc = json_string(paths->find("disc"));
+            out.game_dir = json_string(paths->find("game_dir"));
+            out.memcard = json_string(paths->find("memcard"));
+            out.load_state = json_string(paths->find("load_state"));
+            const Json *video = root.find("video");
+            const auto field = [](const Json *obj, const char *key) -> const Json * { return obj ? obj->find(key) : nullptr; };
+            const auto text_of = [&](const Json *obj, const char *key) {
+                const Json *v = field(obj, key);
+                return (v && v->type == Json::Type::string) ? v->text : std::string();
+            };
+            const auto flag_of = [&](const Json *obj, const char *key) { return json_bool(field(obj, key), false); };
+            const auto put = [&](const char *name, const std::string &value) { if (!value.empty()) out.env[name] = value; };
+            out.window = json_bool(field(video, "window"), true);
+            out.fullscreen = json_bool(field(video, "fullscreen"), false);
+            out.widescreen = json_bool(field(video, "widescreen"), false);
+            // The environment the launcher would pass: the fields of settings_schema.to_env.
+            put("PS2_GPU_HW", text_of(video, "gs") == "software" ? "0" : "1");
+            put("PS2_SDL_RENDERER", text_of(video, "present") == "webgpu" ? "0" : "1");
+            static const char *const kVideoMap[][2] = {{"present_mode", "PS2_PRESENT_MODE"}, {"frame_latency", "PS2_FRAME_LATENCY"},
+                                                       {"present_skip", "PS2_PRESENT_SKIP"}, {"scale", "PS2_SCALE"}, {"sharp_2d", "PS2_SHARP_2D"},
+                                                       {"gpu_hw_indep_max", "PS2_GPU_HW_INDEP_MAX"}, {"gpu_hw_switch_min", "PS2_GPU_HW_SWITCH_MIN"},
+                                                       {"gpu_hw_cache", "PS2_GPU_HW_CACHE"}};
+            for (const auto &m : kVideoMap)
+                put(m[1], text_of(video, m[0]));
+            if (flag_of(video, "aot2ff8")) put("PS2_VU2FF8_AOT", "1");
+            const Json *perf = field(video, "performance");
+            put("PS2_EE_SPEED", text_of(perf, "ee_speed"));
+            static const char *const kPerfFlags[][2] = {{"no_limit", "PS2_NO_LIMIT"}, {"one_thread", "PS2_ONE_THREAD"}, {"no_wait_word", "PS2_NO_WAIT_WORD"},
+                                                        {"tile_thread", "PS2_TILE_THREAD"}, {"gpu_submit_thread", "PS2_GPU_SUBMIT_THREAD"},
+                                                        {"no_vu_thread", "PS2_NO_VU_THREAD"}};
+            for (const auto &m : kPerfFlags)
+                if (flag_of(perf, m[0])) put(m[1], "1");
+            out.env["PS2_VU_LIVE"] = flag_of(perf, "vu_live") ? "1" : "0";
+            const Json *audio = root.find("audio");
+            if (!json_bool(field(audio, "stretch"), true)) put("PS2_AUDIO_STRETCH", "0");
+            if (const std::string pace = text_of(audio, "pace"); !pace.empty() && pace != "auto") put("PS2_PACE", pace);
+            put("PS2_AUDIO_STRETCH_MAX", text_of(audio, "stretch_max"));
+            const Json *ctl = root.find("controllers");
+            if (const Json *dz = field(ctl, "deadzone"); dz && dz->type != Json::Type::null_value)
+                if (const std::string text = json_scalar(*dz); text != "0" && text != "0.0") put("PS2_PAD_DEADZONE", text);
+            if (flag_of(ctl, "log")) put("PS2_PAD_LOG", "1");
+            put("PS2_PAD_SCRIPT", text_of(ctl, "script"));
+            if (!json_bool(field(ctl, "f1"), true)) put("PS2_NO_F1", "1");
+            const Json *log = root.find("logging");
+            if (const Json *tr = field(log, "trace"); tr && tr->type == Json::Type::array)
+                for (const Json &item : tr->array)
+                {
+                    if (item.type != Json::Type::string) continue;
+                    if (item.text == "dma") put("PS2_TRACE_DMA", "1");
+                    else if (item.text == "intc") put("PS2_TRACE_INTC", "1");
+                    else if (item.text == "wait_word") put("PS2_TRACE_WAIT_WORD", "1");
+                }
+            put("PS2_TRACE_DRAWS", text_of(log, "trace_draws"));
+            put("PS2_WATCH", text_of(log, "watch"));
+            put("PS2_FRAME_LOG", text_of(log, "frame_log"));
+            if (flag_of(log, "ee_live_verbose")) put("PS2_EE_LIVE_VERBOSE", "1");
+            if (flag_of(log, "log_copy")) put("PS2_LOG_COPY", "1");
+            out.env_extra = json_env(field(root.find("advanced"), "env"));
+        }
         else
         {
-            std::filesystem::path p = ps2::os::path(raw_runtime);
-            if (p.is_relative()) p = base / p;
-            out.runtime_dir = ps2::os::utf8(p.lexically_normal());
+            std::filesystem::path base = ps2::os::path(file).parent_path();
+            if (base.empty()) base = std::filesystem::current_path();
+            const std::string raw_runtime = json_string(root.find("runtime_dir"));
+            if (raw_runtime.empty())
+                out.runtime_dir = ps2::os::utf8(base);
+            else
+            {
+                std::filesystem::path p = ps2::os::path(raw_runtime);
+                if (p.is_relative()) p = base / p;
+                out.runtime_dir = ps2::os::utf8(p.lexically_normal());
+            }
+            out.binary = json_string(root.find("binary"));
+            out.elf = json_string(root.find("elf"));
+            out.disc = json_string(root.find("disc"));
+            out.game_dir = json_string(root.find("game_dir"));
+            out.memcard = json_string(root.find("memcard"));
+            out.load_state = json_string(root.find("load_state"));
+            out.window = json_bool(root.find("window"), true);
+            out.fullscreen = json_bool(root.find("fullscreen"), false);
+            out.widescreen = json_bool(root.find("widescreen"), false);
+            out.env = json_env(root.find("env"));
+            out.env_extra = json_env(root.find("env_extra"));
         }
-        out.binary = json_string(root.find("binary"));
-        out.elf = json_string(root.find("elf"));
-        out.disc = json_string(root.find("disc"));
-        out.game_dir = json_string(root.find("game_dir"));
-        out.memcard = json_string(root.find("memcard"));
-        out.load_state = json_string(root.find("load_state"));
-        out.window = json_bool(root.find("window"), true);
-        out.fullscreen = json_bool(root.find("fullscreen"), false);
-        out.widescreen = json_bool(root.find("widescreen"), false);
-        out.env = json_env(root.find("env"));
-        out.env_extra = json_env(root.find("env_extra"));
-        if (const Json *profiles = root.find("profiles"); profiles && profiles->type == Json::Type::object)
-            for (const auto &[name, value] : profiles->object)
-                if (value.type == Json::Type::object)
-                {
-                    std::map<std::string, std::string> values;
-                    for (const auto &[key, item] : value.object)
-                        if (!key.empty()) values[key] = json_scalar(item);
-                    out.profiles[name] = std::move(values);
-                }
-        out.profile = json_string(root.find("profile"));
-        if (out.profile.empty()) out.profile = "default";
-        out.profiles["default"];  // it is always offered, even when the file has no profiles at all
-        if (!out.profiles.count(out.profile)) out.profile = "default";
-        std::fprintf(stderr, "[frontend] settings %s (runtime %s, profile %s)\n", file.c_str(), out.runtime_dir.c_str(), out.profile.c_str());
+        // One run, no profiles: "profiles" / "profile" in an older settings.json are ignored.
+        std::fprintf(stderr, "[frontend] settings %s (runtime %s)\n", file.c_str(), out.runtime_dir.c_str());
         return true;
     }
 
@@ -415,27 +477,128 @@ namespace frontend
         return ps2::os::utf8((base / p).lexically_normal());
     }
 
-    void apply_environment(const Settings &settings, const std::string &profile)
+    void apply_environment(const Settings &settings)
     {
         std::map<std::string, std::string> values = settings.env;
-        if (const auto it = settings.profiles.find(profile); it != settings.profiles.end())
-            for (const auto &[key, value] : it->second) values[key] = value;
         for (const auto &[key, value] : settings.env_extra) values[key] = value;
         for (const auto &[key, value] : values)
             if (!key.empty() && key.find('=') == std::string::npos) ps2::os::set_env(key.c_str(), value);
-        std::fprintf(stderr, "[frontend] profile %s: %zu environment value(s) applied\n", profile.c_str(), values.size());
+        std::fprintf(stderr, "[frontend] environment: %zu value(s) applied\n", values.size());
+    }
+
+    bool game_present(const Settings &settings)
+    {
+        std::error_code ec;
+        if (settings.elf.empty()) return false;
+        if (!std::filesystem::is_regular_file(ps2::os::path(resolved(settings, settings.elf)), ec)) return false;
+        if (settings.disc.empty()) return false;
+        const std::filesystem::path disc = ps2::os::path(resolved(settings, settings.disc));
+        if (std::filesystem::is_directory(disc, ec)) return std::filesystem::is_regular_file(disc / "disc_manifest.tsv", ec);
+        return std::filesystem::is_regular_file(disc, ec);
+    }
+
+    namespace
+    {
+        std::string lower_name(std::string s)
+        {
+            for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return s;
+        }
+        bool iso_like(const std::string &name)
+        {
+            const auto dot = name.rfind('.');
+            if (dot == std::string::npos) return false;
+            const std::string ext = lower_name(name.substr(dot + 1));
+            return ext == "iso" || ext == "img" || ext == "bin" || ext == "cso" || ext == "chd" || ext == "mdf" || ext == "nrg";
+        }
+        std::string last_dir_file(const Settings &settings)
+        {
+            if (settings.runtime_dir.empty()) return std::string();
+            return ps2::os::utf8((ps2::os::path(settings.runtime_dir) / "savedata" / "iso_dir.txt").lexically_normal());
+        }
+        std::string read_last_dir(const Settings &settings)
+        {
+            const std::string path = last_dir_file(settings);
+            if (path.empty()) return std::string();
+            std::string out;
+            if (std::FILE *f = ps2::os::open(path, "rb"))
+            {
+                char buffer[4096];
+                while (std::fgets(buffer, sizeof buffer, f)) out += buffer;
+                std::fclose(f);
+            }
+            while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+            return out;
+        }
+        void write_last_dir(const Settings &settings, const std::string &dir)
+        {
+            const std::string path = last_dir_file(settings);
+            if (path.empty()) return;
+            std::error_code ec;
+            std::filesystem::create_directories(ps2::os::path(path).parent_path(), ec);
+            if (std::FILE *f = ps2::os::open(path, "wb"))
+            {
+                std::fputs(dir.c_str(), f);
+                std::fputc('\n', f);
+                std::fclose(f);
+            }
+        }
+        void browse_error(MenuState &state, const char *text)
+        {
+            state.iso_names.clear();
+            state.iso_names.push_back("..");
+            state.iso_sel = 0;
+            state.iso_scroll = 0;
+            state.install_message = text;
+        }
+    }  // namespace
+
+    void browse_refresh(MenuState &state, const Settings &settings)
+    {
+        state.iso_names.clear();
+        state.iso_names.push_back("..");
+        std::error_code ec;
+        const std::filesystem::path dir = ps2::os::path(state.iso_dir);
+        std::vector<std::string> folders, images;
+        if (!std::filesystem::is_directory(dir, ec))
+        {
+            browse_error(state, "No se puede leer la carpeta. Proba con otra.");
+            return;
+        }
+        std::filesystem::directory_iterator it(dir, std::filesystem::directory_options::skip_permission_denied, ec), end;
+        for (; !ec && it != end; it.increment(ec))
+        {
+            const std::string name = ps2::os::utf8(it->path().filename());
+            if (name.empty() || name[0] == '.') continue;
+            std::error_code ec2;
+            if (it->is_directory(ec2)) folders.push_back(name + "/");
+            else if (it->is_regular_file(ec2) && iso_like(name)) images.push_back(name);
+        }
+        const auto by_name = [](const std::string &a, const std::string &b) { return lower_name(a) < lower_name(b); };
+        std::sort(folders.begin(), folders.end(), by_name);
+        std::sort(images.begin(), images.end(), by_name);
+        for (const std::string &f : folders) state.iso_names.push_back(f);
+        for (const std::string &f : images) state.iso_names.push_back(f);
+        state.iso_sel = std::clamp(state.iso_sel, 0, static_cast<int>(state.iso_names.size()) - 1);
+        if (state.iso_sel < state.iso_scroll) state.iso_scroll = state.iso_sel;
+        if (state.iso_sel >= state.iso_scroll + kIsoRows) state.iso_scroll = state.iso_sel - kIsoRows + 1;
+        std::string message;
+        if (folders.empty() && images.empty()) message = "No hay imagenes (.iso, .img, .bin, .cso, .chd) en esta carpeta.";
+        else if (images.empty()) message = "No hay imagenes de disco en esta carpeta: entra a otra.";
+        state.install_message = message;
+        write_last_dir(settings, state.iso_dir);
+    }
+
+    std::string browse_selected_path(const MenuState &state)
+    {
+        if (state.iso_sel < 0 || state.iso_sel >= static_cast<int>(state.iso_names.size())) return std::string();
+        const std::string &name = state.iso_names[state.iso_sel];
+        if (name == ".." || (!name.empty() && name.back() == '/')) return std::string();
+        return ps2::os::utf8((ps2::os::path(state.iso_dir) / ps2::os::path(name)).lexically_normal());
     }
 
     void init(Settings &settings, MenuState &state)
     {
-        state.profile_names.clear();
-        if (settings.profiles.count("default")) state.profile_names.push_back("default");
-        for (const auto &[name, values] : settings.profiles)
-            if (name != "default") state.profile_names.push_back(name);
-        if (state.profile_names.empty()) state.profile_names.push_back("default");
-        state.profile = 0;
-        for (std::size_t i = 0; i < state.profile_names.size(); ++i)
-            if (state.profile_names[i] == settings.profile) state.profile = static_cast<int>(i);
         const auto env_int = [](const char *name, int fallback, int lo, int hi) {
             const std::string text = ps2::os::env(name);
             if (text.empty()) return fallback;
@@ -445,6 +608,7 @@ namespace frontend
         state.fullscreen = state.window_mode == 2;
         state.widescreen = settings.widescreen;
         state.scale = env_int("PS2_SCALE", 1, 1, 4);
+        if (ps2::os::env("PS2_GPU_HW") == "1") state.scale = 1;  // the card path works at 1x (the runtime ignores PS2_SCALE too)
         state.sharp = env_int("PS2_SHARP_2D", 1, 0, 2);
         const std::string bil = ps2::os::env("PS2_BILINEAR"), force = ps2::os::env("PS2_FORCE_BILINEAR");
         state.tex_filter = (!bil.empty() && bil == "0") ? 2 : (!force.empty() && force != "0") ? 1 : 0;
@@ -456,26 +620,48 @@ namespace frontend
         if (!settings.problem.empty()) state.notice = settings.problem;
         else if (settings.file.empty()) state.notice = "Sin settings.json: se usan los argumentos de la linea de comandos.";
         else state.notice.clear();
+        // No game installed (no boot ELF or no disc): screen 2 asks for the ISO; the installer extracts it to a disc folder.
+        state.game_ready = game_present(settings);
+        if (!state.game_ready)
+        {
+            state.screen = 2;
+            state.row = 0;
+            state.install_state = 0;
+            state.install_message.clear();
+            state.chosen_iso.clear();
+            std::string dir = read_last_dir(settings);
+            std::error_code ec;
+            if (dir.empty() || !std::filesystem::is_directory(ps2::os::path(dir), ec))
+            {
+                const std::string home = ps2::os::env("HOME");
+                dir = !home.empty() ? home : ps2::os::utf8(std::filesystem::current_path(ec));
+            }
+            state.iso_dir = dir;
+            state.iso_sel = 0;
+            state.iso_scroll = 0;
+            browse_refresh(state, settings);
+            if (const std::string iso = ps2::os::env("PS2_FE_ISO"); !iso.empty()) state.initial_iso = iso;  // test aid
+        }
     }
 
     void move(MenuState &state, int delta)
     {
         if (delta == 0) return;
         if (state.screen == 0) state.selected = (state.selected + delta + 3) % 3;
-        else state.row = std::clamp(state.row + delta, 0, 7);
+        else if (state.screen == 2)
+        {
+            if (state.iso_names.empty() || state.install_state != 0) return;
+            state.iso_sel = std::clamp(state.iso_sel + delta, 0, static_cast<int>(state.iso_names.size()) - 1);
+            if (state.iso_sel < state.iso_scroll) state.iso_scroll = state.iso_sel;
+            if (state.iso_sel >= state.iso_scroll + kIsoRows) state.iso_scroll = state.iso_sel - kIsoRows + 1;
+        }
+        else state.row = std::clamp(state.row + delta, 0, 6);
     }
 
     void side(MenuState &state, int delta, const Settings &settings)
     {
         if (state.screen != 1 || delta == 0) return;
-        if (state.row == 0 && !state.profile_names.empty())
-        {
-            const int count = static_cast<int>(state.profile_names.size());
-            state.profile = (state.profile + delta + count) % count;
-            apply_environment(settings, state.profile_names[state.profile]);
-            state.notice = "Perfil aplicado a este arranque: " + state.profile_names[state.profile];
-        }
-        else if (state.row == 1)
+        if (state.row == 0)
         {
             state.window_mode = (state.window_mode + (delta > 0 ? 1 : 2)) % 3;
             state.fullscreen = state.window_mode == 2;
@@ -483,25 +669,34 @@ namespace frontend
             static const char *const kModes[] = {"Ventana", "Sin bordes", "Pantalla completa"};
             state.notice = std::string("Pantalla: ") + kModes[state.window_mode];
         }
-        else if (state.row == 2)
+        else if (state.row == 1)
         {
             state.widescreen = !state.widescreen;
             state.notice = std::string("Widescreen: ") + (state.widescreen ? "si" : "no");
         }
-        else if (state.row == 3)
+        else if (state.row == 2)
         {
-            state.scale = (state.scale - 1 + (delta > 0 ? 1 : 3) + 4) % 4 + 1;
-            ps2::os::set_env("PS2_SCALE", std::to_string(state.scale));
-            state.notice = "Resolucion: " + std::to_string(state.scale) + "x (se aplica al iniciar el juego)";
+            if (ps2::os::env("PS2_GPU_HW") == "1")
+            {
+                state.scale = 1;
+                ps2::os::set_env("PS2_SCALE", "1");
+                state.notice = "Resolucion: 1x fija (el card path PS2_GPU_HW=1 trabaja a 1x)";
+            }
+            else
+            {
+                state.scale = (state.scale - 1 + (delta > 0 ? 1 : 3) + 4) % 4 + 1;
+                ps2::os::set_env("PS2_SCALE", std::to_string(state.scale));
+                state.notice = "Resolucion: " + std::to_string(state.scale) + "x (se aplica al iniciar el juego)";
+            }
         }
-        else if (state.row == 4)
+        else if (state.row == 3)
         {
             state.sharp = (state.sharp + (delta > 0 ? 1 : 2)) % 3;
             ps2::os::set_env("PS2_SHARP_2D", std::to_string(state.sharp));
             static const char *const kSharp[] = {"Suave", "Nitido", "Nitido max"};
             state.notice = std::string("Texto y menus: ") + kSharp[state.sharp];
         }
-        else if (state.row == 5)
+        else if (state.row == 4)
         {
             state.tex_filter = (state.tex_filter + (delta > 0 ? 1 : 2)) % 3;
             ps2::os::set_env("PS2_BILINEAR", state.tex_filter == 2 ? "0" : "1");
@@ -509,7 +704,7 @@ namespace frontend
             static const char *const kFilter[] = {"Normal", "Forzar bilinear", "Point"};
             state.notice = std::string("Filtro de texturas: ") + kFilter[state.tex_filter];
         }
-        else if (state.row == 6)
+        else if (state.row == 5)
         {
             if (state.key_template == 2) state.key_template = delta > 0 ? 0 : 1;  // custom -> THDJ / PCSX2
             else state.key_template = 1 - state.key_template;
@@ -531,22 +726,45 @@ namespace frontend
             }
             return Action::quit;
         }
-        if (state.row == 7)
+        if (state.screen == 2)
+        {
+            if (state.install_state != 0 || state.iso_names.empty()) return Action::none;
+            const std::string &name = state.iso_names[state.iso_sel];
+            const std::filesystem::path cur = ps2::os::path(state.iso_dir);
+            if (name == "..")
+            {
+                const std::filesystem::path up = cur.parent_path();
+                if (!up.empty() && up != cur)
+                {
+                    state.iso_dir = ps2::os::utf8(up);
+                    state.iso_sel = 0;
+                    state.iso_scroll = 0;
+                    browse_refresh(state, settings);
+                }
+                return Action::none;
+            }
+            if (!name.empty() && name.back() == '/')
+            {
+                state.iso_dir = ps2::os::utf8((cur / name.substr(0, name.size() - 1)).lexically_normal());
+                state.iso_sel = 0;
+                state.iso_scroll = 0;
+                browse_refresh(state, settings);
+                return Action::none;
+            }
+            state.chosen_iso = ps2::os::utf8((cur / name).lexically_normal());
+            state.install_message = "Instalando " + name + "...";
+            return Action::install;
+        }
+        if (state.row == 6)
         {
             state.screen = 0;
-            return Action::none;
-        }
-        if (state.row == 0)
-        {
-            // Enter on the profile row cycles it, as left/right does: the same thing with one key.
-            side(state, 1, settings);
             return Action::none;
         }
         side(state, 1, settings);
         return Action::none;
     }
 
-    bool back(MenuState &state)
+    bool back(MenuState &state, const Settings &settings)
     {
         if (state.screen == 1)
         {
@@ -554,12 +772,30 @@ namespace frontend
             state.row = 0;
             return true;
         }
+        if (state.screen == 2)
+        {
+            if (state.install_state != 0) return true;  // installing: stay
+            const std::filesystem::path cur = ps2::os::path(state.iso_dir);
+            const std::filesystem::path up = cur.parent_path();
+            if (!up.empty() && up != cur)
+            {
+                state.iso_dir = ps2::os::utf8(up);
+                state.iso_sel = 0;
+                state.iso_scroll = 0;
+                browse_refresh(state, settings);
+                return true;
+            }
+            if (!state.game_ready) return false;  // no game yet and at the root: leave
+            state.screen = 0;
+            state.selected = 0;
+            return true;
+        }
         return false;
     }
 
     int hit(const MenuState &state, int x, int y)
     {
-        for (int i = 0; i < state.hit_count && i < 8; ++i)
+        for (int i = 0; i < state.hit_count && i < 7; ++i)
             if (x >= state.hit_x[i] && x < state.hit_x[i] + state.hit_w[i] && y >= state.hit_y[i] && y < state.hit_y[i] + state.hit_h[i])
                 return i;
         return -1;

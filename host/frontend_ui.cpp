@@ -617,7 +617,7 @@ namespace frontend
                 L.logo_y = static_cast<int>(h * 0.028f);
                 L.title_px = std::clamp(static_cast<int>(std::lround(34.f * s)), 24, 44);
                 L.title_y = L.logo_y + L.logo_h + static_cast<int>(h * 0.018f);
-                L.rows = 8;
+                L.rows = 7;
                 L.panel_w = std::min(static_cast<int>(w * 0.82f), static_cast<int>(940.f * s));
                 L.panel_w = std::max(std::min(w - 40, 360), L.panel_w);
                 L.panel_x = (w - L.panel_w) / 2;
@@ -782,7 +782,8 @@ namespace frontend
         static int last_screen = -1;
         const double dt = last_t > 0.0 ? std::min(0.05, t - last_t) : 0.0;
         last_t = t;
-        const int count = screen == 0 ? 3 : 8;
+        const bool install = state.screen == 2;
+        const int count = install ? 0 : (screen == 0 ? 3 : 7);
         const int index = screen == 0 ? state.selected : state.row;
         const float target_y = static_cast<float>(L.y0 + index * (L.item_h + L.gap));
         if (last_screen != screen || dt == 0.0) hl_y = target_y;
@@ -808,13 +809,105 @@ namespace frontend
             state.hit_w[i] = L.panel_w;
             state.hit_h[i] = L.item_h;
         }
-        draw_selected(out, x0 - 4.f, glow_y, panel_w + 8.f, item_h, radius + 2.f, t);
+        if (!install) draw_selected(out, x0 - 4.f, glow_y, panel_w + 8.f, item_h, radius + 2.f, t);
 
         const u32 kText = col(214, 219, 230);
         const u32 kLit = col(255, 250, 240);
         const u32 kGold = col(255, 204, 122);
         const u32 kDim = col(156, 164, 182);
         const u32 kShadow = col(0, 0, 0);
+
+        if (install)
+        {
+            // Install screen: the game has no boot ELF / disc yet; the player picks the ISO here and the installer extracts it.
+            const std::string title = "INSTALAR JUEGO";
+            const int ty = L.title_y;
+            draw_text_centered(out, w / 2, ty + 2, true, L.title_px, title, col(0, 0, 0), 0.55f);
+            draw_text_centered(out, w / 2, ty, true, L.title_px, title, col(255, 236, 204));
+            const int line_w = std::min(L.panel_w, text_width(true, L.title_px, title) + 80);
+            fill_rrect(out, (w - line_w) * 0.5f, static_cast<float>(ty) + L.title_px * 1.32f, static_cast<float>(line_w), 2.f, 1.f, kGold, col(180, 60, 30), 0.55f);
+            const bool installing = state.install_state != 0;
+            const int visible = std::min(kIsoRows, static_cast<int>(state.iso_names.size()));
+            state.hit_kind = 2;
+            state.hit_count = 0;
+            if (!installing && visible > 0)
+            {
+                const int sel_row = std::clamp(state.iso_sel - state.iso_scroll, 0, visible - 1);
+                static float iso_hl = 0.f;
+                static int iso_last = -1;
+                const float target = static_cast<float>(L.y0 + sel_row * (L.item_h + L.gap));
+                if (iso_last != state.iso_sel || dt == 0.0) iso_hl = target;
+                else iso_hl += (target - iso_hl) * static_cast<float>(1.0 - std::exp(-dt * 16.0));
+                iso_last = state.iso_sel;
+                for (int i = 0; i < visible; ++i)
+                {
+                    const float y = y0 + i * (item_h + gap);
+                    draw_glass(out, x0, y, panel_w, item_h, radius);
+                    state.hit_x[i] = L.panel_x;
+                    state.hit_y[i] = L.y0 + i * (L.item_h + L.gap);
+                    state.hit_w[i] = L.panel_w;
+                    state.hit_h[i] = L.item_h;
+                }
+                state.hit_count = visible;
+                draw_selected(out, x0 - 4.f, iso_hl, panel_w + 8.f, item_h, radius + 2.f, t);
+                for (int i = 0; i < visible; ++i)
+                {
+                    const std::string &name = state.iso_names[state.iso_scroll + i];
+                    const float y = y0 + i * (item_h + gap);
+                    const float lit = 1.f - clamp01(std::fabs((iso_hl + item_h * 0.5f) - (y + item_h * 0.5f)) / (item_h + gap));
+                    const u32 c = mixcol(kText, kLit, lit);
+                    const int px = std::max(14, static_cast<int>(std::lround(L.row_px * 0.92f)));
+                    const bool folder = name != ".." && !name.empty() && name.back() == '/';
+                    const std::string label = fit_text(false, px, name, L.panel_w - static_cast<int>(item_h * 0.84f));
+                    const int ly = static_cast<int>(std::lround(y + (item_h - text_height(false, px, label)) * 0.5f));
+                    draw_text(out, L.panel_x + static_cast<int>(item_h * 0.42f), ly, false, px, label, c, 0.75f + 0.25f * lit);
+                    if (folder || name == "..")
+                        draw_text_right(out, L.panel_x + L.panel_w - static_cast<int>(item_h * 0.38f), ly, false, px, "›", mixcol(kGold, kLit, lit), 0.7f + 0.3f * lit);
+                }
+            }
+            else if (installing)
+            {
+                draw_text_centered(out, w / 2, static_cast<int>(y0 + (item_h + gap) * 2.2f), true, std::max(24, L.row_px), "INSTALANDO...", kLit);
+                const std::string sub = "Verificando la ISO y extrayendo el disco a la carpeta del juego.";
+                const int spx = std::max(12, L.info_px);
+                draw_text_centered(out, w / 2, static_cast<int>(y0 + (item_h + gap) * 2.2f + L.row_px * 1.8f), false, spx, fit_text(false, spx, sub, w - 80), kDim, 0.95f);
+            }
+            {
+                const float iy = static_cast<float>(L.info_y);
+                const float ih = static_cast<float>(std::max(0, L.info_h));
+                if (ih >= L.info_px * 2.2f)
+                {
+                    fill_rrect(out, static_cast<float>(L.panel_x), iy, static_cast<float>(L.panel_w), ih, std::max(8.f, item_h * 0.18f),
+                               col(120, 130, 155), col(80, 86, 110), 0.20f);
+                    fill_rrect(out, static_cast<float>(L.panel_x) + 1.2f, iy + 1.2f, static_cast<float>(L.panel_w) - 2.4f, ih - 2.4f,
+                               std::max(6.f, item_h * 0.16f), col(14, 17, 26), col(8, 10, 16), 0.72f);
+                    const int pad = std::max(10, static_cast<int>(item_h * 0.22f));
+                    const int maxw = L.panel_w - pad * 2;
+                    const std::string lines[4] = {
+                        "No se encontro el disco del juego. Elegi tu ISO de Tony Hawk's Downhill Jam y se instala aca.",
+                        "Carpeta: " + state.iso_dir,
+                        state.install_message,
+                        "El instalador verifica la ISO y la extrae a data/disc (lectura directa, sin ISO).",
+                    };
+                    int y = static_cast<int>(iy) + std::max(6, static_cast<int>(L.info_px * 0.55f));
+                    for (const std::string &line : lines)
+                    {
+                        if (line.empty()) continue;
+                        draw_text(out, L.panel_x + pad, y, false, L.info_px, fit_text(false, L.info_px, line, maxw), kDim, 0.92f, false);
+                        y += static_cast<int>(std::lround(L.info_px * 1.42f));
+                        if (y + L.info_px > static_cast<int>(iy + ih)) break;
+                    }
+                }
+            }
+            if (!state.notice.empty())
+            {
+                const int npx = std::max(12, L.hint_px);
+                draw_text_centered(out, w / 2, L.hint_y - npx - 8, false, npx, fit_text(false, npx, state.notice, w - 60), kGold, 0.95f);
+            }
+            const std::string hint = installing ? "Instalando... espera" : "Flechas: mover     Enter / Cross: abrir o instalar     Esc / Circle: subir de carpeta";
+            draw_text_centered(out, w / 2, L.hint_y, false, L.hint_px, hint, kDim, 0.92f);
+            return;
+        }
 
         if (screen == 0)
         {
@@ -849,23 +942,19 @@ namespace frontend
             const int line_w = std::min(L.panel_w, text_width(true, L.title_px, title) + 80);
             fill_rrect(out, (w - line_w) * 0.5f, static_cast<float>(ty) + L.title_px * 1.32f, static_cast<float>(line_w), 2.f, 1.f, kGold, col(180, 60, 30), 0.55f);
 
-            const std::string profile = state.profile >= 0 && state.profile < static_cast<int>(state.profile_names.size())
-                                             ? state.profile_names[state.profile]
-                                             : std::string("default");
             static const char *const kModeName[] = {"Ventana", "Sin bordes", "Pantalla completa"};
             static const char *const kSharpName[] = {"Suave", "Nítido", "Nítido máx"};
             static const char *const kFilterName[] = {"Normal", "Forzar bilinear", "Point"};
             static const char *const kTemplateValue[] = {"THDJ", "PCSX2", "Personalizado"};
-            const std::string labels[8] = {"Perfil", "Pantalla", "Widescreen", "Resolución", "Texto y menús", "Filtro de texturas", "Teclado (mando)", "Volver"};
-            const std::string values[8] = {profile,
-                                           kModeName[std::clamp(state.window_mode, 0, 2)],
+            const std::string labels[7] = {"Pantalla", "Widescreen", "Resolución", "Texto y menús", "Filtro de texturas", "Teclado (mando)", "Volver"};
+            const std::string values[7] = {kModeName[std::clamp(state.window_mode, 0, 2)],
                                            state.widescreen ? "Sí" : "No",
-                                           std::to_string(std::clamp(state.scale, 1, 4)) + "x",
+                                           ps2::os::env("PS2_GPU_HW") == "1" ? std::string("1x (fija, card path)") : std::to_string(std::clamp(state.scale, 1, 4)) + "x",
                                            kSharpName[std::clamp(state.sharp, 0, 2)],
                                            kFilterName[std::clamp(state.tex_filter, 0, 2)],
                                            kTemplateValue[std::clamp(state.key_template, 0, 2)],
                                            ""};
-            for (int i = 0; i < 8; ++i)
+            for (int i = 0; i < 7; ++i)
             {
                 const float row_y = y0 + i * (item_h + gap);
                 const float lit = 1.f - clamp01(std::fabs((glow_y + item_h * 0.5f) - (row_y + item_h * 0.5f)) / (item_h + gap));
@@ -878,7 +967,7 @@ namespace frontend
                     const int avail = L.panel_w - static_cast<int>(item_h * 0.42f) * 2 - text_width(true, L.row_px, labels[i]) - 30;
                     const std::string v = fit_text(false, vpx, values[i], std::max(40, avail));
                     const int vy = static_cast<int>(std::lround(row_y + (item_h - text_height(false, vpx, v)) * 0.5f));
-                    if (i <= 6)
+                    if (i <= 5)
                     {
                         const int arrow_px = std::max(14, static_cast<int>(vpx * 1.15f));
                         const int aw = text_width(true, arrow_px, "›");

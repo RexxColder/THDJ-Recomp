@@ -5370,6 +5370,13 @@ bool init(Mode m) {
         }
     }
     if (const char *scale = std::getenv("PS2_SCALE")) g_scale = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(scale)), 1u, 4u);
+    // The card path (PS2_GPU_HW=1) works at 1x: at 3x the painter drew the scaled 2D art (name plates, icons and frames: "scaled 2D triangle
+    // with fractional edges" in its counters) three times as large, and the character intro screen fell from 60 to 15 fps (3 fps in the
+    // window on Wayland). set_scale() already refuses a live change while the card path runs; the start is held to 1x the same way.
+    if (g_scale > 1 && hw::enabled()) {
+        std::fprintf(stderr, "[gpu] resolution 1x: the card path (PS2_GPU_HW=1) works at 1x, PS2_SCALE=%u is not used\n", g_scale);
+        g_scale = 1;
+    }
     ps2::set_video_scale(g_scale);
     // PS2_SHARP_2D: how upscaled 2D art (text, icons, menus) is filtered, see SHARP in gs.wgsl: 0 plain bilinear, 1 sharp (the
     // default), 2 sharpest

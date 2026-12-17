@@ -118,8 +118,9 @@ THDJ-Windows/
 ```
 
 `settings.json` uses the fields `elf`, `disc`, `game_dir`, `memcard`, `load_state`, `window`,
-`fullscreen`, `widescreen`, `env`, `env_extra`, `profiles`, `profile`; relative paths resolve against
-`runtime_dir` (the file's folder when `runtime_dir` is omitted):
+`fullscreen`, `widescreen`, `env`, `env_extra`; relative paths resolve against
+`runtime_dir` (the file's folder when `runtime_dir` is omitted). There are no profiles: one run, with
+everything recompiled always on (the old `profiles` / `profile` keys are ignored):
 
 ```json
 {
@@ -130,7 +131,6 @@ THDJ-Windows/
   "window": true,
   "fullscreen": false,
   "widescreen": false,
-  "profile": "default",
   "env": {
     "PS2_PRESENT_MODE": "mailbox",
     "PS2_FRAME_LATENCY": "1",
@@ -138,20 +138,19 @@ THDJ-Windows/
     "PS2_GPU_HW": "1",
     "PS2_NO_F1": "1",
     "PS2_SDL_RENDERER": "1"
-  },
-  "profiles": {
-    "default": {},
-    "software": { "PS2_GPU_HW": "0" },
-    "sio2man": { "PS2_IOP_AOT": "1" }
   }
 }
 ```
 
-Start it with `ps2run.exe --frontend --settings settings.json`. The GTK4 launcher
-(`launcher/launcher.py`, `.desktop`, `install game.sh`) is Linux-only; the upstream PowerShell app
-(`Start.cmd`, `app/`) is a separate generic ps2-native-recomp launcher, not a THDJ launcher. Until a
-Windows launcher is written, `--frontend` covers PLAY, profile, full screen, widescreen and the boot
-paths, and edits to the JSON cover the rest.
+Double-click `ps2run.exe` (no arguments) or run `ps2run.exe --frontend --settings settings.json`: the
+same front-end opens. When the settings name no disc or the boot ELF / disc is missing, the front-end
+opens on its **install screen** (pick the ISO with the built-in browser) and runs `first_run.py --iso
+<image> --root <folder>` next to the exe, which verifies the image and extracts it to
+`data/disc/disc_manifest.tsv` (read directly, no ISO). That installer needs **Python 3** (Linux deploy
+layout); a `ps2run.exe` folder without Python must provide `data/` by hand and point `elf` / `disc` at
+it. The GTK4 launcher (`launcher/launcher.py`, `.desktop`, `install game.sh`) is Linux-only; the
+upstream PowerShell app (`Start.cmd`, `app/`) is a separate generic ps2-native-recomp launcher, not a
+THDJ launcher. See [`frontend-installer.md`](frontend-installer.md).
 
 ## Verification status
 
@@ -159,6 +158,8 @@ paths, and edits to the JSON cover the rest.
 - The Windows cross-compile was verified with llvm-mingw 20260908, SDL2 2.32.10 and wgpu-native
   v29.0.1.1 (`PS2_FREETYPE=OFF`): `ps2run.exe` runs under Wine on Linux (headless software GS with
   Vulkan for the blit path) with the same frame hash and 900-frame smoke numbers as the Linux build,
-  and `--frontend` starts and exits under Wine + Xvfb. A real Windows desktop, native D3D12/Vulkan
+  and `--frontend` starts and exits under Wine + Xvfb. The double-click entry and the ISO installer
+  screen were verified on Linux/Xvfb only (the installer is Python + `tools/ps2_disc_toolkit`; not
+  verified on Windows). A real Windows desktop, native D3D12/Vulkan
   present, SDL window/audio/pad, DXC, IOP AOT and the FreeType-smooth front-end still need testing
   on Windows hardware.

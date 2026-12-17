@@ -780,9 +780,10 @@ int main(int argc, char **argv) {
             return 0;
         }
 
-    // --frontend: the runner's own first screen. The two options belong to it, not to the game, so they are taken out of argv
-    // before anything else reads it; the game's own arguments then come from settings.json exactly as the GTK4 launcher would
-    // have passed them. Without --frontend nothing here runs and the command line behaves as it always did.
+    // --frontend, or no arguments at all (a double-click on the runner): the front-end is the first screen over this same
+    // window. Its options are taken out of argv; the game's own arguments come from settings.json exactly as a launcher
+    // would have passed them, and are rebuilt after the front-end returns on PLAY (the install screen may have rewritten
+    // the settings and saved the game files). Without --frontend (and with arguments) nothing here runs.
     bool frontend = false;
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--frontend") == 0) frontend = true;
@@ -793,6 +794,12 @@ int main(int argc, char **argv) {
     std::vector<std::string> frontend_args;
     std::vector<char *> frontend_argv;
     std::string frontend_settings_arg;
+    bool window_opened = false;
+    // A game packed into this very file (tools/ps2_disc_toolkit bundle) started with no program plays the game on a
+    // double-click; any other runner without arguments opens the front-end.
+    ps2::disc::SelfBundleInfo bundle_info;
+    const bool use_self_bundle = (argc < 2 || argv[1][0] == '-') && ps2::disc::detect_self_bundle(&bundle_info);
+    if (argc < 2 && !use_self_bundle) frontend = true;
     if (frontend) {
         std::vector<std::string> kept;
         kept.reserve(static_cast<std::size_t>(argc) + 8);
@@ -813,74 +820,79 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "--frontend needs a build with the window (SDL2)\n");
         return 1;
 #else
-        const std::string exe_dir = frontend::executable_dir();
-        const std::string settings_file = frontend::find_settings(exe_dir, frontend_settings_arg);
-        frontend::load_settings(settings_file, frontend_settings);
-        if (!frontend_settings.file.empty()) frontend::apply_environment(frontend_settings, frontend_settings.profile);
-        frontend::init(frontend_settings, frontend_state);
+        {
+            const std::string exe_dir = frontend::executable_dir();
+            const std::string settings_file = frontend::find_settings(exe_dir, frontend_settings_arg);
+            frontend::load_settings(settings_file, frontend_settings);
+            if (!frontend_settings.file.empty()) frontend::apply_environment(frontend_settings);
+            frontend::init(frontend_settings, frontend_state);
+        }
         if (ps2::os::env("PS2_WINDOW_TITLE").empty()) ps2::os::set_env("PS2_WINDOW_TITLE", "Tony Hawk's Downhill Jam");
         if (!frontend_settings.file.empty() && !frontend_settings.window)
             std::fprintf(stderr, "[frontend] settings say window=false, but the front-end needs the window: starting windowed\n");
-
-        frontend_args.push_back(kept.empty() ? "ps2run" : kept[0]);
-        const auto option_given = [&](const char *name) {
-            for (std::size_t i = 1; i < kept.size(); ++i)
-                if (kept[i] == name) return true;
-            return false;
+        // The game, as the launcher would name it: the ELF when there is one (the disc is still passed through for its
+        // files), else the disc alone. A positional left by the user wins over settings.json, as a command line should.
+        // When the settings name no game (nothing installed yet), the front-end opens on its install screen instead.
+        const auto build_frontend_args = [&]() {
+            frontend_args.clear();
+            frontend_argv.clear();
+            frontend_args.push_back(kept.empty() ? "ps2run" : kept[0]);
+            const auto option_given = [&](const char *name) {
+                for (std::size_t i = 1; i < kept.size(); ++i)
+                    if (kept[i] == name) return true;
+                return false;
+            };
+            const bool positional = kept.size() > 1 && !kept[1].empty() && kept[1][0] != '-';
+            if (positional) frontend_args.push_back(kept[1]);
+            else if (!frontend_settings.elf.empty()) frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.elf));
+            else if (!frontend_settings.disc.empty()) {
+                frontend_args.push_back("--disc");
+                frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.disc));
+            }
+            const std::size_t rest_from = positional ? 2 : 1;
+            for (std::size_t i = rest_from; i < kept.size(); ++i) frontend_args.push_back(kept[i]);
+            if (!option_given("--disc") && !frontend_settings.disc.empty()) {
+                frontend_args.push_back("--disc");
+                frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.disc));
+            }
+            if (!option_given("--game-dir") && !frontend_settings.game_dir.empty()) {
+                frontend_args.push_back("--game-dir");
+                frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.game_dir));
+            }
+            if (!option_given("--memcard") && !frontend_settings.memcard.empty()) {
+                frontend_args.push_back("--memcard");
+                frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.memcard));
+            }
+            if (!option_given("--load-state") && !frontend_settings.load_state.empty()) {
+                frontend_args.push_back("--load-state");
+                frontend_args.push_back(frontend_settings.load_state == "newest" ? frontend_settings.load_state
+                                                                                 : frontend::resolved(frontend_settings, frontend_settings.load_state));
+            }
+            if (!option_given("--window") && !option_given("--fullscreen"))
+                frontend_args.push_back(frontend_settings.fullscreen ? "--fullscreen" : "--window");
+            if (!option_given("--widescreen") && frontend_settings.widescreen) frontend_args.push_back("--widescreen");
+            // The front-end's switches must be the ones the game will actually get: an explicit --fullscreen/--window or
+            // --widescreen on the command line wins over settings.json, as it does for the game itself.
+            frontend_state.fullscreen = option_given("--fullscreen");
+            frontend_state.widescreen = frontend_settings.widescreen || option_given("--widescreen");
+            for (std::string &a : frontend_args) frontend_argv.push_back(a.data());
+            frontend_argv.push_back(nullptr);
+            argc = static_cast<int>(frontend_args.size());
+            argv = frontend_argv.data();
+            const std::string boot_target = positional ? kept[1]
+                                                       : (!frontend_settings.elf.empty() ? frontend_settings.elf : frontend_settings.disc);
+            std::fprintf(stderr, "[frontend] settings %s; booting %s\n", frontend_settings.file.empty() ? "(none)" : frontend_settings.file.c_str(),
+                         boot_target.empty() ? "(from the command line)" : boot_target.c_str());
         };
-        // The game, as the launcher would name it: the ELF when there is one (the disc is still passed through for its files),
-        // else the disc alone. A positional left by the user wins over settings.json, as a command line should.
-        const bool positional = kept.size() > 1 && !kept[1].empty() && kept[1][0] != '-';
-        if (positional) frontend_args.push_back(kept[1]);
-        else if (!frontend_settings.elf.empty()) frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.elf));
-        else if (!frontend_settings.disc.empty()) {
-            frontend_args.push_back("--disc");
-            frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.disc));
-        } else {
-            std::fprintf(stderr, "--frontend: settings.json names no elf or disc, and no game was given on the command line\n");
-            return 1;
-        }
-        const std::size_t rest_from = positional ? 2 : 1;
-        for (std::size_t i = rest_from; i < kept.size(); ++i) frontend_args.push_back(kept[i]);
-        if (!option_given("--disc") && !frontend_settings.disc.empty()) {
-            frontend_args.push_back("--disc");
-            frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.disc));
-        }
-        if (!option_given("--game-dir") && !frontend_settings.game_dir.empty()) {
-            frontend_args.push_back("--game-dir");
-            frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.game_dir));
-        }
-        if (!option_given("--memcard") && !frontend_settings.memcard.empty()) {
-            frontend_args.push_back("--memcard");
-            frontend_args.push_back(frontend::resolved(frontend_settings, frontend_settings.memcard));
-        }
-        if (!option_given("--load-state") && !frontend_settings.load_state.empty()) {
-            frontend_args.push_back("--load-state");
-            frontend_args.push_back(frontend_settings.load_state == "newest" ? frontend_settings.load_state
-                                                                             : frontend::resolved(frontend_settings, frontend_settings.load_state));
-        }
-        if (!option_given("--window") && !option_given("--fullscreen"))
-            frontend_args.push_back(frontend_settings.fullscreen ? "--fullscreen" : "--window");
-        if (!option_given("--widescreen") && frontend_settings.widescreen) frontend_args.push_back("--widescreen");
-        // The front-end's switches must be the ones the game will actually get: an explicit --fullscreen/--window or
-        // --widescreen on the command line wins over settings.json, as it does for the game itself.
-        frontend_state.fullscreen = option_given("--fullscreen");
-        frontend_state.widescreen = frontend_settings.widescreen || option_given("--widescreen");
-        for (std::string &a : frontend_args) frontend_argv.push_back(a.data());
-        frontend_argv.push_back(nullptr);
-        argc = static_cast<int>(frontend_args.size());
-        argv = frontend_argv.data();
-        const std::string boot_target = positional ? kept[1]
-                                                   : (!frontend_settings.elf.empty() ? frontend_settings.elf : frontend_settings.disc);
-        std::fprintf(stderr, "[frontend] settings %s; booting %s\n", frontend_settings.file.empty() ? "(none)" : frontend_settings.file.c_str(),
-                     boot_target.empty() ? "(from the command line)" : boot_target.c_str());
+        // The front-end runs first, over the window: with no game installed it shows the install screen (the ISO is verified
+        // and extracted to the disc folder), and on PLAY the settings are read again before the game's arguments are built.
+        if (!open_window(frontend_settings.fullscreen)) return 1;
+        window_opened = true;
+        if (!run_frontend(frontend_settings, frontend_state)) return 0;
+        if (!frontend_settings.file.empty()) frontend::load_settings(frontend_settings.file, frontend_settings);
+        build_frontend_args();
 #endif
     }
-
-    // A game packed into this very file (tools/ps2_disc_toolkit bundle) starts with no program: the disc comes from
-    // the file itself and the saves go beside it. Any option after the name still works (--frames, --window, ...).
-    ps2::disc::SelfBundleInfo bundle_info;
-    const bool use_self_bundle = (argc < 2 || argv[1][0] == '-') && ps2::disc::detect_self_bundle(&bundle_info);
     if ((argc < 2 || argv[1][0] == '-') && !use_self_bundle && !ps2::disc::bundle_problem().empty()) {
         // A game too big for one Windows program file comes as the program plus a data file beside it; that file is missing or
         // damaged. Said in plain words (a box on a double-click, where no console shows).
@@ -1109,10 +1121,7 @@ int main(int argc, char **argv) {
     // The window says which game runs: PS2_WINDOW_TITLE when a launcher sets it, else the disc's serial.
     if (window && ps2::os::env("PS2_WINDOW_TITLE").empty())
         if (const std::string serial = disc_serial(program_location); !serial.empty()) ps2::os::set_env("PS2_WINDOW_TITLE", serial);
-    if (window && !open_window(fullscreen)) return 1;
-    // --frontend: the first screen over this same window. PLAY returns here and the rest of main boots the game in it; SALIR
-    // closes the window and ends the program from run_frontend (0 is a clean exit, not an error).
-    if (window && frontend && !run_frontend(frontend_settings, frontend_state)) return 0;
+    if (window && !window_opened && !open_window(fullscreen)) return 1;
     if (window) ps2::crash::enter_thread(ps2::crash::Thread::Gpu);  // this thread shows the pictures from now on
 #endif
     // Vector programs the build does not know are compiled in the background while the game runs (docs/vu-live.md). On in a window,
